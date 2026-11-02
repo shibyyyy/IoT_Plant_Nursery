@@ -3,7 +3,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { createClient } from '@supabase/supabase-js';
-import { updateUserRoleAction, updateUserStatusAction, deleteUserAction } from './actions';
+import { updateUserRoleAction, updateUserStatusAction, deleteUserAction, updateLastSeenAction } from './actions';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
@@ -15,7 +15,6 @@ export default function UserRolesPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('All roles');
   const [statusFilter, setStatusFilter] = useState('All statuses');
-  const [currentLoggedInUser, setCurrentLoggedInUser] = useState<string | null>(null);
 
   const fetchUsers = async () => {
     try {
@@ -26,7 +25,11 @@ export default function UserRolesPage() {
       }
 
       const activeUser = getCookie('sproutly_session');
-      setCurrentLoggedInUser(activeUser || null);
+
+      // Send a heartbeat ping for the currently logged-in user
+      if (activeUser) {
+        await updateLastSeenAction(activeUser);
+      }
 
       const { data, error } = await supabase
         .from('UserAcc')
@@ -39,12 +42,19 @@ export default function UserRolesPage() {
     } catch (err) {
       console.error('Error fetching users:', err);
     } finally {
-      setLoading(false);
+      loading && setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchUsers();
+
+    // Poll every 10 seconds to sync online statuses across multiple users on the internet
+    const intervalId = setInterval(() => {
+      fetchUsers();
+    }, 10000);
+
+    return () => clearInterval(intervalId);
   }, []);
 
   const handleRoleChange = async (accId: any, newRole: string) => {
@@ -77,9 +87,20 @@ export default function UserRolesPage() {
   };
 
   const totalAccounts = users.length;
-  const onlineCount = users.filter(u => u.username === currentLoggedInUser && (u.status || 'Active').toLowerCase() === 'active').length;
+  
+  // Count users active within the last 30 seconds globally
+  const onlineCount = users.filter(u => {
+    const isDeactivated = ['deactivated', 'inactive', 'rejected'].includes((u.status || '').toLowerCase());
+    const isPending = (u.status || '').toLowerCase() === 'pending';
+    if (isDeactivated || isPending || !u.last_seen) return false;
+
+    const lastSeenTime = new Date(u.last_seen).getTime();
+    const now = new Date().getTime();
+    return (now - lastSeenTime) < 30000;
+  }).length;
+
   const adminCount = users.filter(u => u.role?.toLowerCase() === 'administrator' || u.role?.toLowerCase() === 'admin').length;
-  const deactivatedCount = users.filter(u => u.status?.toLowerCase() === 'deactivated' || u.status?.toLowerCase() === 'inactive' || u.status?.toLowerCase() === 'rejected').length;
+  const deactivatedCount = users.filter(u => ['deactivated', 'inactive', 'rejected'].includes(u.status?.toLowerCase())).length;
 
   const filteredUsers = users.filter((user) => {
     const matchesSearch = 
@@ -193,7 +214,9 @@ export default function UserRolesPage() {
                   const isPending = statusStr.toLowerCase() === 'pending';
                   const isRejected = statusStr.toLowerCase() === 'rejected';
                   const isDeactivated = statusStr.toLowerCase() === 'deactivated' || statusStr.toLowerCase() === 'inactive' || isRejected;
-                  const isOnline = user.username === currentLoggedInUser && !isDeactivated && !isPending;
+                  
+                  // Evaluate online status based on timestamp recency (within 30 seconds)
+                  const isOnline = !isDeactivated && !isPending && user.last_seen && (new Date().getTime() - new Date(user.last_seen).getTime() < 30000);
                   const initials = user.username ? user.username.substring(0, 2).toUpperCase() : 'US';
 
                   return (
@@ -251,7 +274,6 @@ export default function UserRolesPage() {
                       <td className="py-4 px-6 text-right whitespace-nowrap">
                         {isPending ? (
                           <div className="flex items-center justify-end space-x-2">
-                            {/* Check Button (Approve -> Active) */}
                             <button 
                               type="button"
                               onClick={() => handleStatusChange(user.AccID, 'Active')}
@@ -262,7 +284,6 @@ export default function UserRolesPage() {
                                 <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                               </svg>
                             </button>
-                            {/* X Button (Reject -> Rejected) */}
                             <button 
                               type="button"
                               onClick={() => handleStatusChange(user.AccID, 'Rejected')}
@@ -276,7 +297,6 @@ export default function UserRolesPage() {
                           </div>
                         ) : isRejected ? (
                           <div className="flex items-center justify-end space-x-2">
-                            {/* Approve Button */}
                             <button 
                               type="button"
                               onClick={() => handleStatusChange(user.AccID, 'Active')}
@@ -284,7 +304,6 @@ export default function UserRolesPage() {
                             >
                               Approve
                             </button>
-                            {/* Delete Button */}
                             <button 
                               type="button"
                               onClick={() => handleDeleteUser(user.AccID)}
