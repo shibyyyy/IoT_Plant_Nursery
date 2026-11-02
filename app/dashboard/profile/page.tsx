@@ -1,18 +1,18 @@
 // app/dashboard/profile/page.tsx
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { fetchProfileDataAction, updateProfileDataAction } from './actions';
 
 export default function ProfileSettingsPage() {
   // --- PROFILE DATA STATE ---
-  const [email, setEmail] = useState('maria.cruz@sproutly.com');
-  const [phone, setPhone] = useState('+639811712992');
-  const [username, setUsername] = useState('Maria Cruz');
+  const [email, setEmail] = useState('Loading...');
+  const [username, setUsername] = useState('Loading...');
+  const [isLoading, setIsLoading] = useState(true);
 
   // --- EDIT MODE STATE ---
   const [isEditing, setIsEditing] = useState(false);
   const [tempEmail, setTempEmail] = useState(email);
-  const [tempPhone, setTempPhone] = useState(phone);
   const [tempUsername, setTempUsername] = useState(username);
 
   // --- PASSWORD POPUP STATE ---
@@ -21,24 +21,61 @@ export default function ProfileSettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
+  // Fetch initial profile data via Server Action
+  useEffect(() => {
+    async function loadProfile() {
+      const result = await fetchProfileDataAction();
+      
+      if (result.data) {
+        setUsername(result.data.username);
+        setEmail(result.data.email);
+        setTempUsername(result.data.username);
+        setTempEmail(result.data.email);
+      } else {
+        // Fallback for errors or empty states
+        setUsername('Maria Cruz');
+        setEmail('maria.cruz@sproutly.com');
+        setTempUsername('Maria Cruz');
+        setTempEmail('maria.cruz@sproutly.com');
+      }
+      setIsLoading(false);
+    }
+
+    loadProfile();
+  }, []);
+
   const handleStartEditing = () => {
     setTempEmail(email);
-    setTempPhone(phone);
     setTempUsername(username);
     setIsEditing(true);
   };
 
   const handleCancelEditing = () => {
     setIsEditing(false);
+    setTempEmail(email);
+    setTempUsername(username);
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    setEmail(tempEmail);
-    setPhone(tempPhone);
+    
+    // Optimistic UI update
     setUsername(tempUsername);
+    setEmail(tempEmail);
     setIsEditing(false);
-    alert('Profile updated successfully!');
+
+    const result = await updateProfileDataAction(tempUsername, tempEmail);
+    
+    if (result.error) {
+      alert(result.error);
+      // Revert optimistic update on failure
+      setUsername(username);
+      setEmail(email);
+      setTempUsername(username);
+      setTempEmail(email);
+    } else {
+      alert('Profile updated successfully!');
+    }
   };
 
   const handleChangePasswordSubmit = (e: React.FormEvent) => {
@@ -47,12 +84,21 @@ export default function ProfileSettingsPage() {
       alert("New passwords don't match!");
       return;
     }
+    // TODO: Wire up to a changePasswordAction in actions.ts later
     alert("Password changed successfully!");
     setIsPasswordModalOpen(false);
     setCurrentPassword('');
     setNewPassword('');
     setConfirmPassword('');
   };
+
+  if (isLoading) {
+    return (
+      <main className="p-4 sm:p-8 flex-1 flex items-center justify-center">
+        <p className="text-gray-500 font-medium">Loading profile data...</p>
+      </main>
+    );
+  }
 
   return (
     <main className="p-4 sm:p-8 flex-1 overflow-y-auto">
@@ -63,7 +109,6 @@ export default function ProfileSettingsPage() {
         <p className="text-xs sm:text-sm text-gray-500 mt-1">Manage your profile, password and preferences.</p>
       </div>
 
-      {/* Changed max-w-4xl to w-full so it spans nicely across the screen */}
       <div className="w-full space-y-6">
         
         {/* Profile Card */}
@@ -109,10 +154,10 @@ export default function ProfileSettingsPage() {
             {/* Avatar & Basic Info Header */}
             <div className="flex items-center space-x-4 sm:space-x-6 mb-6 sm:mb-8">
               <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#8ceb8c] text-green-900 flex items-center justify-center text-lg sm:text-xl font-bold shrink-0 shadow-inner">
-                MC
+                {username ? username.substring(0, 2).toUpperCase() : 'U'}
               </div>
               <div className="space-y-1">
-                <h3 className="text-lg sm:text-xl font-bold text-gray-800">Maria Cruz</h3>
+                <h3 className="text-lg sm:text-xl font-bold text-gray-800">{username}</h3>
                 <p className="text-xs text-gray-500 font-medium">Administrator</p>
                 {isEditing && (
                   <div className="flex space-x-2 pt-1 sm:pt-2">
@@ -124,8 +169,8 @@ export default function ProfileSettingsPage() {
               </div>
             </div>
 
-            {/* Form Fields Grid - Expanded to 3 columns to utilize screen width neatly */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6">
+            {/* Form Fields Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
               
               <div className="space-y-1.5">
                 <label className="text-xs font-bold uppercase tracking-wider text-gray-500">Username</label>
@@ -147,19 +192,6 @@ export default function ProfileSettingsPage() {
                   disabled={!isEditing}
                   value={isEditing ? tempEmail : email} 
                   onChange={(e) => setTempEmail(e.target.value)} 
-                  className={`w-full px-4 py-2.5 rounded-xl border text-sm transition-colors ${
-                    isEditing ? 'border-green-500 bg-white focus:outline-none focus:ring-2 focus:ring-green-500' : 'border-gray-200 bg-gray-50/50 text-gray-600 cursor-not-allowed'
-                  }`} 
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold uppercase tracking-wider text-gray-500">Phone Number</label>
-                <input 
-                  type="tel" 
-                  disabled={!isEditing}
-                  value={isEditing ? tempPhone : phone} 
-                  onChange={(e) => setTempPhone(e.target.value)} 
                   className={`w-full px-4 py-2.5 rounded-xl border text-sm transition-colors ${
                     isEditing ? 'border-green-500 bg-white focus:outline-none focus:ring-2 focus:ring-green-500' : 'border-gray-200 bg-gray-50/50 text-gray-600 cursor-not-allowed'
                   }`} 
@@ -192,7 +224,11 @@ export default function ProfileSettingsPage() {
             <h2 className="text-base sm:text-lg font-bold text-gray-800">Sign out</h2>
             <p className="text-xs text-gray-500 mt-0.5">Log out of your account on this device.</p>
           </div>
-          <button type="button" className="bg-[#ef4444] text-white px-5 py-2.5 rounded-xl text-xs font-semibold hover:bg-red-600 transition-colors shadow-sm cursor-pointer self-start sm:self-auto">
+          <button 
+            type="button" 
+            onClick={() => { window.location.href = '/login'; }}
+            className="bg-[#ef4444] text-white px-5 py-2.5 rounded-xl text-xs font-semibold hover:bg-red-600 transition-colors shadow-sm cursor-pointer self-start sm:self-auto"
+          >
             Log out
           </button>
         </div>

@@ -1,8 +1,13 @@
 // app/(auth)/register/page.tsx
-import React from 'react';
+'use client';
+
+import React, { useActionState } from 'react';
 import Link from 'next/link';
+import { registerAction } from '../actions';
 
 export default function RegisterPage() {
+  const [state, formAction, isPending] = useActionState(registerAction, null);
+
   return (
     <div className="max-w-md w-full">
       
@@ -25,16 +30,25 @@ export default function RegisterPage() {
         <p className="text-gray-500 italic">Register to start managing your seedling nursery</p>
       </div>
 
-      {/* Form */}
-      <form className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]">
+      {/* Form using server action */}
+      <form action={formAction} className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]">
         <div className="space-y-4">
           
+          {state?.error && (
+            <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-lg text-xs font-medium">
+              {state.error}
+            </div>
+          )}
+
           {/* Username Input */}
           <div className="space-y-1.5">
             <label className="text-sm font-medium text-gray-700 block">Username</label>
             <input 
               type="text" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="username"
+              required
+              placeholder="Enter your username"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
@@ -43,7 +57,10 @@ export default function RegisterPage() {
             <label className="text-sm font-medium text-gray-700 block">Email</label>
             <input 
               type="email" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="email"
+              required
+              placeholder="Enter your email"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
@@ -52,7 +69,10 @@ export default function RegisterPage() {
             <label className="text-sm font-medium text-gray-700 block">Password</label>
             <input 
               type="password" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="password"
+              required
+              placeholder="Create a password"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
@@ -61,16 +81,20 @@ export default function RegisterPage() {
             <label className="text-sm font-medium text-gray-700 block">Confirm Password</label>
             <input 
               type="password" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="confirmPassword"
+              required
+              placeholder="Confirm your password"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
           {/* Register Button */}
           <button 
-            type="button" 
-            className="w-full bg-[#2a2a2a] text-white font-medium py-3 rounded-md mt-2 hover:bg-black transition-colors"
+            type="submit" 
+            disabled={isPending}
+            className="w-full bg-[#2a2a2a] text-white font-medium py-3 rounded-md mt-2 hover:bg-black transition-colors cursor-pointer disabled:opacity-50"
           >
-            Register
+            {isPending ? 'Creating Account...' : 'Register'}
           </button>
 
           {/* Login Redirect Prompt */}

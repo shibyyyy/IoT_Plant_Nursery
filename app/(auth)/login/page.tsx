@@ -1,8 +1,13 @@
 // app/(auth)/login/page.tsx
-import React from 'react';
+'use client';
+
+import React, { useActionState } from 'react';
 import Link from 'next/link';
+import { loginAction } from '../actions';
 
 export default function LoginPage() {
+  const [state, formAction, isPending] = useActionState(loginAction, null);
+
   return (
     <div className="max-w-md w-full">
       
@@ -25,15 +30,24 @@ export default function LoginPage() {
         <p className="text-gray-500 italic">Login to see how your seedlings are doing today</p>
       </div>
 
-      {/* Form */}
-      <form className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]">
+      {/* Form using server action */}
+      <form action={formAction} className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]">
         <div className="space-y-5">
           
+          {state?.error && (
+            <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-lg text-xs font-medium">
+              {state.error}
+            </div>
+          )}
+
           <div className="space-y-2">
             <label className="text-sm font-medium text-gray-700 block">Username</label>
             <input 
               type="text" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="username"
+              required
+              placeholder="Enter your username"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
@@ -41,15 +55,19 @@ export default function LoginPage() {
             <label className="text-sm font-medium text-gray-700 block">Password</label>
             <input 
               type="password" 
-              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all"
+              name="password"
+              required
+              placeholder="Enter your password"
+              className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
           </div>
 
           <button 
-            type="button" 
-            className="w-full bg-[#2a2a2a] text-white font-medium py-3 rounded-md mt-2 hover:bg-black transition-colors"
+            type="submit" 
+            disabled={isPending}
+            className="w-full bg-[#2a2a2a] text-white font-medium py-3 rounded-md mt-2 hover:bg-black transition-colors cursor-pointer disabled:opacity-50"
           >
-            Login
+            {isPending ? 'Logging in...' : 'Login'}
           </button>
 
           <div className="flex items-center justify-between pt-2">

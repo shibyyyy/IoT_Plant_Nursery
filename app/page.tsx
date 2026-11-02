@@ -1,9 +1,117 @@
-// page.tsx
-import React from 'react';
+// app/page.tsx
+'use client';
+
+import React, { useState } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
+import { createClient } from '@supabase/supabase-js';
+import bcrypt from 'bcryptjs';
+
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
+const supabase = createClient(supabaseUrl, supabaseKey);
 
 export default function LandingPage() {
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState('');
+
+  const [staffLoading, setStaffLoading] = useState(false);
+  const [staffMessage, setStaffMessage] = useState('');
+
+  // Function to create the hashed admin account in UserAcc
+  const handleCreateAdmin = async () => {
+    setLoading(true);
+    setMessage('');
+
+    try {
+      const salt = bcrypt.genSaltSync(10);
+      const hashedPassword = bcrypt.hashSync('admin123', salt);
+
+      const { data: existingUser } = await supabase
+        .from('UserAcc')
+        .select('*')
+        .eq('username', 'admin')
+        .single();
+
+      if (existingUser) {
+        setMessage('Admin account already exists in UserAcc!');
+        setLoading(false);
+        return;
+      }
+
+      const { error } = await supabase
+        .from('UserAcc')
+        .insert([
+          {
+            username: 'admin',
+            email: 'admin@sproutly.com',
+            password: hashedPassword,
+            role: 'Administrator',
+            status: 'Active'
+          }
+        ]);
+
+      if (error) {
+        console.error('Supabase insert error:', error);
+        setMessage(`Error: ${error.message}`);
+      } else {
+        setMessage('Success! Admin account created (Username: admin | Password: admin123)');
+      }
+    } catch (err: any) {
+      console.error('Unexpected error:', err);
+      setMessage(`Unexpected error: ${err.message || err}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Function to create the hashed sample staff account in UserAcc
+  const handleCreateStaff = async () => {
+    setStaffLoading(true);
+    setStaffMessage('');
+
+    try {
+      const salt = bcrypt.genSaltSync(10);
+      const hashedPassword = bcrypt.hashSync('staff123', salt);
+
+      const { data: existingUser } = await supabase
+        .from('UserAcc')
+        .select('*')
+        .eq('username', 'staff')
+        .single();
+
+      if (existingUser) {
+        setStaffMessage('Staff account already exists in UserAcc!');
+        setStaffLoading(false);
+        return;
+      }
+
+      const { error } = await supabase
+        .from('UserAcc')
+        .insert([
+          {
+            username: 'staff',
+            email: 'staff@sproutly.com',
+            password: hashedPassword,
+            role: 'Staff', // Non-admin role restricting access to audit logs and user roles
+            status: 'Active'
+          }
+        ]);
+
+      if (error) {
+        console.error('Supabase insert error:', error);
+        setStaffMessage(`Error: ${error.message}`);
+      } else {
+        setStaffMessage('Success! Staff account created (Username: staff | Password: staff123)');
+      }
+    } catch (err: any) {
+      console.error('Unexpected error:', err);
+      setStaffMessage(`Unexpected error: ${err.message || err}`);
+    } finally {
+      setStaffLoading(false);
+    }
+  };
+
   return (
     <div className="bg-white text-black font-sans w-full selection:bg-green-200">
       
@@ -23,7 +131,6 @@ export default function LandingPage() {
           <a href="#features" className="hover:opacity-80 transition-opacity">Features</a>
           <a href="#objectives" className="hover:opacity-80 transition-opacity">Objectives</a>
           <a href="#contact" className="hover:opacity-80 transition-opacity">Contact</a>
-          {/* Routed to Login page */}
           <Link href="/login" className="bg-black text-white px-5 py-2 rounded-full hover:bg-gray-800 transition-colors">
             Login
           </Link>
@@ -43,16 +150,52 @@ export default function LandingPage() {
               <p className="text-gray-600 text-lg leading-relaxed max-w-md">
                 Track soil moisture, temperature, humidity and light for your seedlings in real time, from any phone or computer. Spot problems early and keep every plant healthy.
               </p>
-              <div className="flex flex-col sm:flex-row gap-4 pt-4">
-                {/* Routed to Login page */}
-                <Link href="/login" className="bg-black text-white px-8 py-3 rounded-full text-center font-medium hover:bg-gray-800 transition-colors">
-                  Login to dashboard
-                </Link>
-                {/* Routed to Register page */}
-                <Link href="/register" className="bg-white border-2 border-gray-300 text-black px-8 py-3 rounded-full text-center font-medium hover:border-black transition-colors">
-                  Create account
-                </Link>
+              
+              <div className="space-y-3 pt-2">
+                <div className="flex flex-col sm:flex-row gap-4">
+                  <Link href="/login" className="bg-black text-white px-8 py-3 rounded-full text-center font-medium hover:bg-gray-800 transition-colors">
+                    Login to dashboard
+                  </Link>
+                  <Link href="/register" className="bg-white border-2 border-gray-300 text-black px-8 py-3 rounded-full text-center font-medium hover:border-black transition-colors">
+                    Create account
+                  </Link>
+                </div>
+                
+                {/* Account Creator Trigger Buttons */}
+                <div className="pt-2 flex flex-col gap-2">
+                  <div>
+                    <button 
+                      onClick={handleCreateAdmin} 
+                      disabled={loading}
+                      className="text-xs font-semibold bg-green-100 text-green-800 hover:bg-green-200 px-4 py-2 rounded-lg transition-colors border border-green-300 shadow-xs cursor-pointer"
+                    >
+                      {loading ? 'Creating Admin...' : '⚡ Seed Default Admin Account (admin / admin123)'}
+                    </button>
+                    {message && (
+                      <p className={`text-xs mt-1 font-medium ${message.includes('Success') || message.includes('already exists') ? 'text-green-600' : 'text-red-500'}`}>
+                        {message}
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <button 
+                      onClick={handleCreateStaff} 
+                      disabled={staffLoading}
+                      className="text-xs font-semibold bg-blue-100 text-blue-800 hover:bg-blue-200 px-4 py-2 rounded-lg transition-colors border border-blue-300 shadow-xs cursor-pointer"
+                    >
+                      {staffLoading ? 'Creating Staff...' : '⚡ Seed Default Staff Account (staff / staff123)'}
+                    </button>
+                    {staffMessage && (
+                      <p className={`text-xs mt-1 font-medium ${staffMessage.includes('Success') || staffMessage.includes('already exists') ? 'text-green-600' : 'text-red-500'}`}>
+                        {staffMessage}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
               </div>
+
             </div>
             
             <div className="w-full flex justify-center drop-shadow-2xl">
@@ -182,7 +325,6 @@ export default function LandingPage() {
         <section className="min-h-screen pt-[90px] pb-6 px-6 flex flex-col">
           <div className="flex-1 flex flex-col items-center justify-center w-full text-center space-y-8 my-auto">
             <h2 className="text-4xl md:text-5xl font-extrabold tracking-tight">Ready to check your seedlings?</h2>
-            {/* Routed to Login page */}
             <Link href="/login" className="bg-black text-white px-10 py-3 rounded-full font-medium hover:bg-gray-800 transition-colors">
               Login
             </Link>

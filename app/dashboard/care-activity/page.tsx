@@ -1,62 +1,84 @@
 // app/dashboard/care-activity/page.tsx
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { fetchCareActivitiesAction } from './actions';
 
-// Updated mock data to use 'user' instead of 'operation'
-const initialActivities = [
-  {
-    id: 1,
-    user: 'Jamie Lee',
-    description: 'Bed A3 watered for 3 minutes',
-    datetime: 'Wed, 21 Oct 2026 - 10:42 AM',
-    color: 'bg-[#6fe6ff]', // Light cyan
-  },
-  {
-    id: 2,
-    user: 'Alex Rivera',
-    description: 'Grow lights turned on in Bed 1',
-    datetime: 'Wed, 21 Oct 2026 - 11:23 AM',
-    color: 'bg-[#d8fb6b]', // Light lime
-  },
-  {
-    id: 3,
-    user: 'Jamie Lee',
-    description: 'Applied to Bed 2',
-    datetime: 'Wed, 21 Oct 2026 - 12:37 AM',
-    color: 'bg-[#ff7b7b]', // Light coral red
-  }
-];
+interface CareActivityItem {
+  id: number;
+  user: string;
+  userImage: string | null;
+  description: string;
+  datetime: string;
+  rawDate: string;
+  color: string;
+}
 
 export default function CareActivityPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [userFilter, setUserFilter] = useState('All users');
   const [dateFilter, setDateFilter] = useState('All dates');
+  const [activities, setActivities] = useState<CareActivityItem[]>([]);
+  const [availableUsers, setAvailableUsers] = useState<string[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
 
-  // Filter logic based on search description and the selected user
-  const filteredActivities = initialActivities.filter(activity => {
-    const matchesSearch = 
+  useEffect(() => {
+    async function loadData() {
+      const res = await fetchCareActivitiesAction();
+      if (res.success) {
+        setActivities(res.activities);
+        setAvailableUsers(res.users);
+      }
+      setIsLoading(false);
+    }
+
+    // Initial fetch
+    loadData();
+
+    // Auto-refresh polling every 1 second
+    const intervalId = setInterval(loadData, 1000);
+    return () => clearInterval(intervalId);
+  }, []);
+
+  // Filter logic handled purely on the UI state
+  const filteredActivities = activities.filter(activity => {
+    const matchesSearch =
       activity.description.toLowerCase().includes(searchTerm.toLowerCase()) ||
       activity.user.toLowerCase().includes(searchTerm.toLowerCase());
-    
+
     const matchesUser = userFilter === 'All users' || activity.user === userFilter;
-    
-    return matchesSearch && matchesUser;
+
+    let matchesDate = true;
+    if (dateFilter !== 'All dates') {
+      const activityDate = new Date(activity.rawDate);
+      const now = new Date();
+
+      if (dateFilter === 'Today') {
+        matchesDate = activityDate.toDateString() === now.toDateString();
+      } else if (dateFilter === 'This Week') {
+        const weekAgo = new Date();
+        weekAgo.setDate(now.getDate() - 7);
+        matchesDate = activityDate >= weekAgo;
+      } else if (dateFilter === 'This Month') {
+        matchesDate =
+          activityDate.getMonth() === now.getMonth() &&
+          activityDate.getFullYear() === now.getFullYear();
+      }
+    }
+
+    return matchesSearch && matchesUser && matchesDate;
   });
 
   return (
-    <main className="p-4 sm:p-8 space-y-6 sm:space-y-8 flex-1">
+    <main className="p-4 sm:p-8 space-y-6 sm:space-y-8 flex-1 bg-gray-50/30 min-h-screen">
       
-      {/* Header Title */}
       <div>
-        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">Care activity</h1>
+        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">Care activity</h1>
         <p className="text-xs sm:text-sm text-gray-500 mt-1">Watering, fertilizing, and other care done for your seedlings</p>
       </div>
 
-      {/* Search and Filters - Stacked on mobile, row on larger screens */}
       <div className="flex flex-col sm:flex-row items-center gap-4">
         
-        {/* Search Bar */}
         <div className="relative flex-1 w-full">
           <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
             <svg className="w-5 h-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -68,26 +90,26 @@ export default function CareActivityPage() {
             placeholder="Search description" 
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg text-xs sm:text-sm focus:outline-none focus:ring-1 focus:ring-green-500 focus:border-green-500 bg-white"
+            className="w-full pl-10 pr-4 py-2.5 border border-gray-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-green-500 bg-white shadow-sm"
           />
         </div>
 
-        {/* Dropdowns */}
         <div className="flex items-center gap-3 w-full sm:w-auto">
           <select 
             value={userFilter}
             onChange={(e) => setUserFilter(e.target.value)}
-            className="w-full sm:w-auto bg-white border border-gray-200 text-gray-600 text-xs sm:text-sm rounded-lg focus:ring-green-500 focus:border-green-500 px-4 py-2 outline-none font-medium cursor-pointer"
+            className="w-full sm:w-auto bg-white border border-gray-200 text-gray-800 text-xs sm:text-sm rounded-xl focus:ring-2 focus:ring-green-500 px-4 py-2.5 outline-none font-medium cursor-pointer shadow-sm"
           >
             <option value="All users">All users</option>
-            <option value="Jamie Lee">Jamie Lee</option>
-            <option value="Alex Rivera">Alex Rivera</option>
+            {availableUsers.map(user => (
+              <option key={user} value={user}>{user}</option>
+            ))}
           </select>
 
           <select 
             value={dateFilter}
             onChange={(e) => setDateFilter(e.target.value)}
-            className="w-full sm:w-auto bg-white border border-gray-200 text-gray-600 text-xs sm:text-sm rounded-lg focus:ring-green-500 focus:border-green-500 px-4 py-2 outline-none font-medium cursor-pointer"
+            className="w-full sm:w-auto bg-white border border-gray-200 text-gray-800 text-xs sm:text-sm rounded-xl focus:ring-2 focus:ring-green-500 px-4 py-2.5 outline-none font-medium cursor-pointer shadow-sm"
           >
             <option value="All dates">All dates</option>
             <option value="Today">Today</option>
@@ -97,47 +119,59 @@ export default function CareActivityPage() {
         </div>
       </div>
 
-      {/* Activity Table with horizontal scroll wrapper for mobile */}
-      <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse min-w-[550px]">
             
-            {/* Table Header */}
             <thead>
-              <tr className="border-b border-gray-200 bg-gray-50/30 text-[10px] sm:text-xs text-gray-500 uppercase tracking-wider font-bold">
+              <tr className="border-b border-gray-200 bg-gray-50/50 text-[10px] sm:text-xs text-gray-500 uppercase tracking-wider font-bold">
                 <th className="px-4 sm:px-6 py-3 sm:py-4 w-1/4">User</th>
                 <th className="px-4 sm:px-6 py-3 sm:py-4 w-1/2">Description</th>
                 <th className="px-4 sm:px-6 py-3 sm:py-4 w-1/4">Date & Time</th>
               </tr>
             </thead>
             
-            {/* Table Body */}
             <tbody className="divide-y divide-gray-100">
-              {filteredActivities.map((activity) => (
-                <tr key={activity.id} className="hover:bg-gray-50/50 transition-colors">
-                  <td className="px-4 sm:px-6 py-3 sm:py-4">
-                    <div className="flex items-center space-x-3">
-                      <span className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full ${activity.color} shrink-0`}></span>
-                      <span className="text-xs sm:text-sm font-medium text-gray-700">{activity.user}</span>
-                    </div>
-                  </td>
-                  <td className="px-4 sm:px-6 py-3 sm:py-4">
-                    <span className="text-xs sm:text-sm text-gray-600">{activity.description}</span>
-                  </td>
-                  <td className="px-4 sm:px-6 py-3 sm:py-4">
-                    <span className="text-xs sm:text-sm text-gray-500 whitespace-nowrap">{activity.datetime}</span>
+              {isLoading ? (
+                <tr>
+                  <td colSpan={3} className="px-6 py-12 text-center text-sm text-gray-400 font-medium">
+                    Loading care activities...
                   </td>
                 </tr>
-              ))}
-              
-              {/* Empty state padding rows */}
-              {Array.from({ length: 3 }).map((_, index) => (
-                <tr key={`empty-${index}`}>
-                  <td className="px-4 sm:px-6 py-5 sm:py-7"></td>
-                  <td className="px-4 sm:px-6 py-5 sm:py-7"></td>
-                  <td className="px-4 sm:px-6 py-5 sm:py-7"></td>
+              ) : filteredActivities.length === 0 ? (
+                <tr>
+                  <td colSpan={3} className="px-6 py-12 text-center text-sm text-gray-400 font-medium">
+                    No care activities found.
+                  </td>
                 </tr>
-              ))}
+              ) : (
+                filteredActivities.map((activity) => (
+                  <tr key={activity.id} className="hover:bg-gray-50/60 transition-colors">
+                    <td className="px-4 sm:px-6 py-4 sm:py-5">
+                      <div className="flex items-center space-x-3">
+                        {activity.userImage ? (
+                          <img 
+                            src={activity.userImage} 
+                            alt={activity.user} 
+                            className="w-6 h-6 sm:w-7 sm:h-7 rounded-full object-cover shrink-0 border border-gray-200 shadow-sm"
+                          />
+                        ) : (
+                          <span className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full ${activity.color} shrink-0 flex items-center justify-center text-[10px] font-bold text-gray-700`}>
+                            {activity.user.charAt(0).toUpperCase()}
+                          </span>
+                        )}
+                        <span className="text-xs sm:text-sm font-bold text-gray-800">{activity.user}</span>
+                      </div>
+                    </td>
+                    <td className="px-4 sm:px-6 py-4 sm:py-5">
+                      <span className="text-xs sm:text-sm text-gray-600 font-medium">{activity.description}</span>
+                    </td>
+                    <td className="px-4 sm:px-6 py-4 sm:py-5">
+                      <span className="text-xs sm:text-sm text-gray-400 whitespace-nowrap">{activity.datetime}</span>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
 
           </table>

@@ -6,20 +6,83 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { SettingsProvider } from './SettingsContext';
+import { supabase as supabaseClient } from '../../utils/supabase';
+import { logoutAction } from '../(auth)/actions';
+import { fetchLayoutUserDataAction } from './actions'; 
+
+interface NotificationItem {
+  NotifID: number;
+  created_at: string;
+  desc: string;
+  AccID: number;
+  isRead: boolean;
+}
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [currentDate, setCurrentDate] = useState('');
   
-  const [notifications, setNotifications] = useState([
-    { id: 1, message: "Water sprinkler activated automatically", time: "Oct 25, 2026 2:34 PM" },
-    { id: 2, message: "System running in manual mode", time: "Oct 21, 2026 10:15 AM" }
-  ]);
+  const [userRole, setUserRole] = useState<string>('Staff');
+  const [userName, setUserName] = useState<string>('Staff');
+  
+  const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
 
   const notificationRef = useRef<HTMLDivElement>(null);
+  const isFetchingRef = useRef(false);
 
   useEffect(() => {
+    setCurrentDate(new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }));
+
+    async function fetchUserDataAndNotifications() {
+      if (isFetchingRef.current) return; 
+      isFetchingRef.current = true;
+
+      try {
+        const layoutData = await fetchLayoutUserDataAction();
+
+        if (layoutData.success && layoutData.userData) {
+          const { AccID, username, role } = layoutData.userData;
+          setUserRole(role || 'Staff');
+          setUserName(username || 'Staff');
+
+          const { count, error: notifError } = await supabaseClient
+            .from('Notification')
+            .select('*', { count: 'exact', head: true })
+            .eq('AccID', AccID)
+            .eq('isRead', false);
+
+          if (!notifError && count !== null) {
+            setUnreadCount(count);
+          }
+
+          // Fetch enough notifications to allow scrolling (20 items)
+          const { data: notifList, error: listError } = await supabaseClient
+            .from('Notification')
+            .select('*')
+            .eq('AccID', AccID)
+            .order('created_at', { ascending: false })
+            .limit(20);
+
+          if (!listError && notifList) {
+            setRecentNotifications(notifList);
+          }
+        }
+      } catch (err) {
+        console.error("Error fetching user data or notifications:", err);
+      } finally {
+        isFetchingRef.current = false;
+      }
+    }
+
+    fetchUserDataAndNotifications();
+
+    const intervalId = setInterval(() => {
+      fetchUserDataAndNotifications();
+    }, 10000);
+
     const handleClickOutside = (event: MouseEvent | TouchEvent) => {
       if (notificationRef.current && !notificationRef.current.contains(event.target as Node)) {
         setShowNotifications(false);
@@ -27,38 +90,70 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('touchstart', handleClickOutside);
+    
     return () => {
+      clearInterval(intervalId);
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('touchstart', handleClickOutside);
     };
-  }, []);
+  }, [pathname]);
 
   useEffect(() => {
     setIsMobileMenuOpen(false);
+    setShowNotifications(false);
   }, [pathname]);
+
+  const handlePopupMarkAsRead = async (notifID: number, currentIsRead: boolean) => {
+    if (currentIsRead) return;
+
+    try {
+      const { error } = await supabaseClient
+        .from('Notification')
+        .update({ isRead: true })
+        .eq('NotifID', notifID);
+
+      if (!error) {
+        setRecentNotifications(prev =>
+          prev.map(item => item.NotifID === notifID ? { ...item, isRead: true } : item)
+        );
+        setUnreadCount(prev => Math.max(0, prev - 1));
+      }
+    } catch (err) {
+      console.error('Error marking notification as read:', err);
+    }
+  };
 
   const getActiveTabName = () => {
     if (pathname === '/dashboard') return 'Overview';
     if (pathname === '/dashboard/notifications') return 'Notifications';
     if (pathname === '/dashboard/manual-controller') return 'Manual controller';
     if (pathname === '/dashboard/care-activity') return 'Care activity';
+    if (pathname === '/dashboard/audit-log') return 'Audit log';
+    if (pathname === '/dashboard/user-roles') return 'User & roles';
     if (pathname === '/dashboard/settings') return 'Settings';
     if (pathname === '/dashboard/profile') return 'Profile Settings';
     return 'Overview';
   };
 
-  const navItems = [
+  const baseNavItems = [
     { name: 'Overview', href: '/dashboard' },
     { name: 'Notifications', href: '/dashboard/notifications' },
     { name: 'Manual controller', href: '/dashboard/manual-controller' },
     { name: 'Care activity', href: '/dashboard/care-activity' },
   ];
 
+  const adminNavItems = [
+    { name: 'Audit log', href: '/dashboard/audit-log' },
+    { name: 'User & roles', href: '/dashboard/user-roles' },
+  ];
+
+  const isAdmin = userRole.toLowerCase() === 'admin' || userRole.toLowerCase() === 'administrator';
+  const navItems = isAdmin ? [...baseNavItems, ...adminNavItems] : baseNavItems;
+
   return (
     <SettingsProvider>
       <div className="min-h-screen bg-gray-50/50 text-black font-sans flex relative">
         
-        {/* MOBILE BACKDROP */}
         {isMobileMenuOpen && (
           <div 
             onClick={() => setIsMobileMenuOpen(false)} 
@@ -66,7 +161,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           />
         )}
 
-        {/* SIDEBAR DRAWER */}
         <aside className={`w-64 bg-[#1da055] text-white flex flex-col justify-between p-6 fixed inset-y-0 left-0 z-40 shadow-xl transform transition-transform duration-300 ease-in-out ${
           isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
         }`}>
@@ -95,9 +189,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                       }`}
                     >
                       <span className="text-sm">{item.name}</span>
-                      {item.name === 'Notifications' && notifications.length > 0 && (
+                      {item.name === 'Notifications' && unreadCount > 0 && (
                         <span className="bg-black/30 text-white text-xs px-2 py-0.5 rounded-full font-bold">
-                          {notifications.length}
+                          {unreadCount}
                         </span>
                       )}
                     </Link>
@@ -116,32 +210,35 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
           </div>
 
-          {/* BOTTOM PROFILE */}
           <div className="flex items-center justify-between pt-4 border-t border-green-600">
             <Link href="/dashboard/profile" className="flex items-center space-x-3 hover:opacity-80 transition-opacity truncate">
               <div className="w-9 h-9 rounded-full bg-white text-[#1da055] font-bold flex items-center justify-center shrink-0 text-xs">
-                MC
+                {userName.substring(0, 2).toUpperCase()}
               </div>
               <div className="truncate">
-                <p className="text-xs font-bold leading-tight truncate">Maria Cruz</p>
-                <p className="text-[10px] text-green-100 truncate">Administrator</p>
+                <p className="text-xs font-bold leading-tight truncate">{userName}</p>
+                <p className="text-[10px] text-green-100 truncate">{userRole}</p>
               </div>
             </Link>
 
-            <Link href="/login" className="text-green-100 hover:text-white transition-colors shrink-0 ml-2" title="Logout">
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-              </svg>
-            </Link>
+            <form action={logoutAction}>
+              <button 
+                type="submit" 
+                className="text-green-100 hover:text-white transition-colors shrink-0 ml-2 cursor-pointer bg-transparent border-none p-0 flex items-center" 
+                title="Logout"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                </svg>
+              </button>
+            </form>
           </div>
         </aside>
 
-        {/* MAIN CONTENT AREA */}
         <div className="flex-1 ml-0 md:ml-64 flex flex-col min-h-screen w-full overflow-x-hidden">
           
-          {/* HEADER */}
           <header className="h-[68px] bg-white border-b border-gray-200 flex items-center justify-between px-4 sm:px-8 sticky top-0 z-30">
-            <div className="flex items-center space-x-2 text-xs sm:text-sm text-gray-500 font-medium truncate">
+            <div className="flex items-center space-x-2 text-xs sm:text-sm text-gray-700 font-bold truncate">
               <button 
                 onClick={() => setIsMobileMenuOpen(true)}
                 className="md:hidden p-1.5 rounded-lg hover:bg-gray-100 text-gray-700 focus:outline-none"
@@ -152,47 +249,94 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 </svg>
               </button>
 
-              <span className="hidden sm:inline">Administration</span>
-              <span className="hidden sm:inline">&gt;</span>
-              <span className="text-black font-bold truncate">{getActiveTabName()}</span>
+              <span className="text-base sm:text-lg text-black truncate">{getActiveTabName()}</span>
             </div>
 
-            <div className="flex items-center space-x-4">
-              <span className="text-xs font-medium text-gray-600 hidden xs:inline">Wed, 21 Oct 2026</span>
+            <div className="flex items-center space-x-3">
+              <span className="text-xs font-semibold text-gray-600 hidden xs:inline bg-gray-100 px-3 py-1.5 rounded-xl border border-gray-200/60 shadow-inner">{currentDate}</span>
               
               <div className="relative flex items-center" ref={notificationRef}>
-                <button type="button" onClick={() => setShowNotifications(prev => !prev)} className="relative p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-600 focus:outline-none">
+                <button 
+                  type="button" 
+                  onClick={() => setShowNotifications(prev => !prev)} 
+                  className="relative p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-600 focus:outline-none cursor-pointer"
+                  aria-label="Toggle notifications"
+                >
                   <svg className="w-5 h-5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                     <path strokeLinecap="round" strokeLinejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
                   </svg>
-                  {notifications.length > 0 && <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-red-500 rounded-full animate-pulse pointer-events-none"></span>}
+                  {unreadCount > 0 && <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-red-500 rounded-full animate-pulse pointer-events-none"></span>}
                 </button>
 
                 {showNotifications && (
-                  <div className="absolute right-0 top-full mt-3 w-72 sm:w-80 bg-white rounded-2xl shadow-2xl border border-gray-100 p-4 z-50">
-                    <div className="flex items-center justify-between pb-3 border-b border-gray-100 mb-3">
-                      <h3 className="font-bold text-gray-800 text-sm">Notifications</h3>
-                      <button type="button" onClick={() => setShowNotifications(false)} className="text-xs font-semibold text-gray-400 hover:text-black border border-gray-200 px-2.5 py-1 rounded-lg">Close</button>
+                  <div className="absolute right-0 top-full mt-3 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-gray-100 p-4 z-50 flex flex-col">
+                    <div className="flex items-center justify-between pb-3 border-b border-gray-100 mb-3 shrink-0">
+                      <div className="flex items-center space-x-2">
+                        <h3 className="font-bold text-gray-800 text-sm">Notifications</h3>
+                        {unreadCount > 0 && (
+                          <span className="text-[10px] bg-red-100 text-red-600 font-bold px-2 py-0.5 rounded-full">
+                            {unreadCount} unread
+                          </span>
+                        )}
+                      </div>
+                      <button 
+                        type="button" 
+                        onClick={() => setShowNotifications(false)} 
+                        className="text-xs font-semibold text-gray-400 hover:text-black border border-gray-200 px-2.5 py-1 rounded-lg cursor-pointer"
+                      >
+                        Close
+                      </button>
                     </div>
-                    {notifications.length > 0 ? (
-                      notifications.map(notif => (
-                        <div key={notif.id} className="bg-gray-50 border-l-4 border-red-500 p-3 rounded-xl relative mb-3 shadow-sm">
-                          <span className="absolute top-3 right-3 w-2 h-2 bg-red-500 rounded-full"></span>
-                          <p className="text-xs text-gray-800 font-medium pr-4">{notif.message}</p>
-                          <p className="text-[10px] text-gray-400 mt-1">{notif.time}</p>
+
+                    {/* REDUCED MAX-HEIGHT: max-h-[165px] perfectly fits 2 notification items (approx 75px each + gaps) */}
+                    <div className="space-y-3 max-h-[165px] overflow-y-auto mb-3 pr-2 overscroll-contain scroll-smooth">
+                      {recentNotifications.length > 0 ? (
+                        recentNotifications.map(notif => {
+                          const dateObj = new Date(notif.created_at);
+                          const timeString = isNaN(dateObj.getTime()) 
+                            ? notif.created_at 
+                            : dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ', ' + dateObj.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+
+                          return (
+                            <div 
+                              key={notif.NotifID} 
+                              onClick={() => handlePopupMarkAsRead(notif.NotifID, notif.isRead)}
+                              className={`p-3 rounded-xl relative transition-colors cursor-pointer border shrink-0 ${
+                                !notif.isRead 
+                                  ? 'bg-sky-50/60 border-sky-100 hover:bg-sky-50' 
+                                  : 'bg-gray-50 border-gray-100 hover:bg-gray-100'
+                              }`}
+                            >
+                              {!notif.isRead && (
+                                <span className="absolute top-3 right-3 w-2 h-2 bg-red-500 rounded-full"></span>
+                              )}
+                              <p className="text-xs text-gray-800 font-medium pr-4 leading-snug">
+                                {notif.desc}
+                              </p>
+                              <p className="text-[10px] text-gray-400 mt-1.5">{timeString}</p>
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <div className="text-center py-6">
+                          <p className="text-xs text-gray-500">No new notifications</p>
                         </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-6"><p className="text-xs text-gray-500">No new notifications</p></div>
-                    )}
-                    <button type="button" className="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2 rounded-xl text-xs">See All</button>
+                      )}
+                    </div>
+
+                    <Link 
+                      href="/dashboard/notifications" 
+                      onClick={() => setShowNotifications(false)}
+                      className="block text-center w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2.5 rounded-xl text-xs transition-colors shrink-0"
+                    >
+                      See All
+                    </Link>
                   </div>
                 )}
               </div>
             </div>
           </header>
 
-          {/* PAGE CONTENT */}
           {children}
           
         </div>
