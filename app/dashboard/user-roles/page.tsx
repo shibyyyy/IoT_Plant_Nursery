@@ -3,7 +3,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { createClient } from '@supabase/supabase-js';
-import { updateUserRoleAction, updateUserStatusAction, deleteUserAction, updateLastSeenAction } from './actions';
+import { updateUserRoleAction, updateUserStatusAction, deleteUserAction } from './actions';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
@@ -18,19 +18,6 @@ export default function UserRolesPage() {
 
   const fetchUsers = async () => {
     try {
-      function getCookie(name: string) {
-        const value = `; ${document.cookie}`;
-        const parts = value.split(`; ${name}=`);
-        if (parts.length === 2) return parts.pop()?.split(';').shift();
-      }
-
-      const activeUser = getCookie('sproutly_session');
-
-      // Send a heartbeat ping for the currently logged-in user
-      if (activeUser) {
-        await updateLastSeenAction(activeUser);
-      }
-
       const { data, error } = await supabase
         .from('UserAcc')
         .select('*')
@@ -42,7 +29,7 @@ export default function UserRolesPage() {
     } catch (err) {
       console.error('Error fetching users:', err);
     } finally {
-      loading && setLoading(false);
+      setLoading(false);
     }
   };
 

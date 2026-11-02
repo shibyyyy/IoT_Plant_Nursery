@@ -121,6 +121,12 @@ export async function fetchLayoutUserDataAction() {
 
     if (error || !data) return { success: false };
 
+    // HEARTBEAT: Automatically update last_seen for ANY logged-in user globally across all dashboard pages
+    await supabase
+      .from('UserAcc')
+      .update({ last_seen: new Date().toISOString() })
+      .eq('username', loggedInUsername);
+
     return { success: true, userData: data };
   } catch (err) {
     console.error("Layout data fetch error:", err);
