@@ -161,7 +161,7 @@ export default function LandingPage() {
                   </Link>
                 </div>
                 
-                {/* Account Creator Trigger Buttons */}
+                {/* Account Creator Trigger Buttons 
                 <div className="pt-2 flex flex-col gap-2">
                   <div>
                     <button 
@@ -192,7 +192,7 @@ export default function LandingPage() {
                       </p>
                     )}
                   </div>
-                </div>
+                </div>*/}
 
               </div>
 
