@@ -262,7 +262,7 @@ export default function ManualControllerPage() {
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
           </svg>
           <span className="font-bold text-xs sm:text-sm text-gray-800">
-            {isManualControl ? "You're in manual control" : "You're in automatic mode (Controls Disabled & Reset)"}
+            {isManualControl ? "You're in manual control" : "You're in automatic mode (Controls Disabled)"}
           </span>
         </div>
         <div className="flex items-center justify-between sm:justify-end space-x-3 border-t sm:border-t-0 pt-2 sm:pt-0 border-green-200">
