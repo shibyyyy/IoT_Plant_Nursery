@@ -1,27 +1,42 @@
 // app/dashboard/profile/page.tsx
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { fetchProfileDataAction, updateProfileDataAction } from './actions';
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  fetchProfileDataAction, 
+  updateProfileDataAction, 
+  changePasswordAction, 
+  updateAvatarAction, 
+  removeAvatarAction,
+  checkUsernameExistsAction,
+  checkEmailExistsAction
+} from './actions';
 
 export default function ProfileSettingsPage() {
-  // --- PROFILE DATA STATE ---
   const [email, setEmail] = useState('Loading...');
   const [username, setUsername] = useState('Loading...');
+  const [role, setRole] = useState('Staff');
+  const [profileUrl, setProfileUrl] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // --- EDIT MODE STATE ---
   const [isEditing, setIsEditing] = useState(false);
   const [tempEmail, setTempEmail] = useState(email);
   const [tempUsername, setTempUsername] = useState(username);
 
-  // --- PASSWORD POPUP STATE ---
+  // Validation states
+  const [usernameError, setUsernameError] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
-  // Fetch initial profile data via Server Action
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     async function loadProfile() {
       const result = await fetchProfileDataAction();
@@ -29,14 +44,10 @@ export default function ProfileSettingsPage() {
       if (result.data) {
         setUsername(result.data.username);
         setEmail(result.data.email);
+        setRole(result.data.role || 'Staff');
+        setProfileUrl(result.data.profile || null);
         setTempUsername(result.data.username);
         setTempEmail(result.data.email);
-      } else {
-        // Fallback for errors or empty states
-        setUsername('Maria Cruz');
-        setEmail('maria.cruz@sproutly.com');
-        setTempUsername('Maria Cruz');
-        setTempEmail('maria.cruz@sproutly.com');
       }
       setIsLoading(false);
     }
@@ -47,6 +58,8 @@ export default function ProfileSettingsPage() {
   const handleStartEditing = () => {
     setTempEmail(email);
     setTempUsername(username);
+    setUsernameError(null);
+    setEmailError(null);
     setIsEditing(true);
   };
 
@@ -54,12 +67,49 @@ export default function ProfileSettingsPage() {
     setIsEditing(false);
     setTempEmail(email);
     setTempUsername(username);
+    setUsernameError(null);
+    setEmailError(null);
+  };
+
+  // Immediate Username Validation (Length 8-12 + Uniqueness)
+  const handleUsernameChange = async (val: string) => {
+    setTempUsername(val);
+    if (val.length < 8 || val.length > 12) {
+      setUsernameError('Username must be 8-12 characters long.');
+      return;
+    }
+    const res = await checkUsernameExistsAction(val.trim());
+    if (res.exists) {
+      setUsernameError('Username is already taken.');
+    } else {
+      setUsernameError(null);
+    }
+  };
+
+  // Immediate Email Validation (Strict format with 2-3 letter extension + Uniqueness)
+  const handleEmailChange = async (val: string) => {
+    setTempEmail(val);
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
+    if (!emailRegex.test(val)) {
+      setEmailError('Invalid email format (must have a 2-3 letter extension like .com, .ph).');
+      return;
+    }
+    const res = await checkEmailExistsAction(val.trim());
+    if (res.exists) {
+      setEmailError('Email is already taken.');
+    } else {
+      setEmailError(null);
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     
-    // Optimistic UI update
+    if (usernameError || emailError) {
+      alert('Please fix the validation errors before saving.');
+      return;
+    }
+
     setUsername(tempUsername);
     setEmail(tempEmail);
     setIsEditing(false);
@@ -68,7 +118,6 @@ export default function ProfileSettingsPage() {
     
     if (result.error) {
       alert(result.error);
-      // Revert optimistic update on failure
       setUsername(username);
       setEmail(email);
       setTempUsername(username);
@@ -78,18 +127,66 @@ export default function ProfileSettingsPage() {
     }
   };
 
-  const handleChangePasswordSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newPassword !== confirmPassword) {
-      alert("New passwords don't match!");
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 2 * 1024 * 1024) {
+      alert('File size exceeds 2MB limit.');
       return;
     }
-    // TODO: Wire up to a changePasswordAction in actions.ts later
-    alert("Password changed successfully!");
-    setIsPasswordModalOpen(false);
-    setCurrentPassword('');
-    setNewPassword('');
-    setConfirmPassword('');
+
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      const base64String = reader.result as string;
+      setProfileUrl(base64String);
+
+      const res = await updateAvatarAction(base64String);
+      if (res.error) {
+        alert(res.error);
+      } else {
+        alert('Profile picture updated successfully!');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemovePhoto = async () => {
+    if (confirm('Are you sure you want to remove your profile picture?')) {
+      setProfileUrl(null);
+      const res = await removeAvatarAction();
+      if (res.error) {
+        alert(res.error);
+      } else {
+        alert('Profile picture removed.');
+      }
+    }
+  };
+
+  const handleChangePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordSuccess(null);
+
+    if (newPassword !== confirmPassword) {
+      setPasswordError("New passwords don't match!");
+      return;
+    }
+
+    const result = await changePasswordAction(currentPassword, newPassword);
+
+    if (result.error) {
+      setPasswordError(result.error);
+    } else {
+      setPasswordSuccess("Password changed successfully!");
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setTimeout(() => {
+        setIsPasswordModalOpen(false);
+        setPasswordSuccess(null);
+      }, 1500);
+    }
   };
 
   if (isLoading) {
@@ -103,7 +200,6 @@ export default function ProfileSettingsPage() {
   return (
     <main className="p-4 sm:p-8 flex-1 overflow-y-auto">
       
-      {/* Header */}
       <div className="mb-6 sm:mb-8">
         <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">Profile Settings</h1>
         <p className="text-xs sm:text-sm text-gray-500 mt-1">Manage your profile, password and preferences.</p>
@@ -111,11 +207,8 @@ export default function ProfileSettingsPage() {
 
       <div className="w-full space-y-6">
         
-        {/* Profile Card */}
         <div className="bg-[#faf9fb] border border-gray-100 rounded-2xl p-4 sm:p-8 shadow-sm">
-          
           <form onSubmit={handleSaveProfile}>
-            {/* Card Header with Edit Button */}
             <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6 pb-4 border-b border-gray-200/60">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-gray-800">Personal Information</h2>
@@ -143,7 +236,12 @@ export default function ProfileSettingsPage() {
                   </button>
                   <button 
                     type="submit" 
-                    className="bg-[#22c55e] hover:bg-green-600 text-white px-4 py-1.5 rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                    disabled={!!usernameError || !!emailError}
+                    className={`px-4 py-1.5 rounded-lg text-xs font-semibold shadow-sm transition-colors ${
+                      usernameError || emailError 
+                        ? 'bg-gray-300 text-gray-500 cursor-not-allowed' 
+                        : 'bg-[#22c55e] hover:bg-green-600 text-white cursor-pointer'
+                    }`}
                   >
                     Save Changes
                   </button>
@@ -151,38 +249,63 @@ export default function ProfileSettingsPage() {
               )}
             </div>
 
-            {/* Avatar & Basic Info Header */}
             <div className="flex items-center space-x-4 sm:space-x-6 mb-6 sm:mb-8">
-              <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#8ceb8c] text-green-900 flex items-center justify-center text-lg sm:text-xl font-bold shrink-0 shadow-inner">
-                {username ? username.substring(0, 2).toUpperCase() : 'U'}
+              <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#8ceb8c] text-green-900 flex items-center justify-center text-lg sm:text-xl font-bold shrink-0 shadow-inner overflow-hidden">
+                {profileUrl ? (
+                  <img src={profileUrl} alt="Profile" className="w-full h-full object-cover" />
+                ) : (
+                  username ? username.substring(0, 2).toUpperCase() : 'U'
+                )}
               </div>
               <div className="space-y-1">
                 <h3 className="text-lg sm:text-xl font-bold text-gray-800">{username}</h3>
-                <p className="text-xs text-gray-500 font-medium">Administrator</p>
-                {isEditing && (
-                  <div className="flex space-x-2 pt-1 sm:pt-2">
-                    <button type="button" className="text-xs text-[#1da055] hover:underline font-semibold">Change photo</button>
-                    <span className="text-gray-300">|</span>
-                    <button type="button" className="text-xs text-red-500 hover:underline font-semibold">Remove</button>
-                  </div>
-                )}
+                <p className="text-xs text-gray-500 font-medium capitalize">{role}</p>
+                
+                <input 
+                  type="file" 
+                  ref={fileInputRef} 
+                  onChange={handleFileChange} 
+                  accept="image/*" 
+                  className="hidden" 
+                />
+
+                <div className="flex space-x-2 pt-1">
+                  <button 
+                    type="button" 
+                    onClick={() => fileInputRef.current?.click()} 
+                    className="text-xs text-[#1da055] hover:underline font-semibold cursor-pointer"
+                  >
+                    Change photo
+                  </button>
+                  {profileUrl && (
+                    <>
+                      <span className="text-gray-300">|</span>
+                      <button 
+                        type="button" 
+                        onClick={handleRemovePhoto} 
+                        className="text-xs text-red-500 hover:underline font-semibold cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Form Fields Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
-              
               <div className="space-y-1.5">
-                <label className="text-xs font-bold uppercase tracking-wider text-gray-500">Username</label>
+                <label className="text-xs font-bold uppercase tracking-wider text-gray-500">Username (8-12 chars)</label>
                 <input 
                   type="text" 
                   disabled={!isEditing}
                   value={isEditing ? tempUsername : username} 
-                  onChange={(e) => setTempUsername(e.target.value)} 
+                  onChange={(e) => handleUsernameChange(e.target.value)} 
                   className={`w-full px-4 py-2.5 rounded-xl border text-sm transition-colors ${
                     isEditing ? 'border-green-500 bg-white focus:outline-none focus:ring-2 focus:ring-green-500' : 'border-gray-200 bg-gray-50/50 text-gray-600 cursor-not-allowed'
                   }`} 
                 />
+                {usernameError && <p className="text-xs text-red-500 font-semibold mt-1">{usernameError}</p>}
               </div>
 
               <div className="space-y-1.5">
@@ -191,19 +314,17 @@ export default function ProfileSettingsPage() {
                   type="email" 
                   disabled={!isEditing}
                   value={isEditing ? tempEmail : email} 
-                  onChange={(e) => setTempEmail(e.target.value)} 
+                  onChange={(e) => handleEmailChange(e.target.value)} 
                   className={`w-full px-4 py-2.5 rounded-xl border text-sm transition-colors ${
                     isEditing ? 'border-green-500 bg-white focus:outline-none focus:ring-2 focus:ring-green-500' : 'border-gray-200 bg-gray-50/50 text-gray-600 cursor-not-allowed'
                   }`} 
                 />
+                {emailError && <p className="text-xs text-red-500 font-semibold mt-1">{emailError}</p>}
               </div>
-
             </div>
-
           </form>
         </div>
 
-        {/* Password Security Card */}
         <div className="bg-[#faf9fb] border border-gray-100 rounded-2xl p-4 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
             <h2 className="text-base sm:text-lg font-bold text-gray-800">Password Security</h2>
@@ -211,14 +332,17 @@ export default function ProfileSettingsPage() {
           </div>
           <button 
             type="button" 
-            onClick={() => setIsPasswordModalOpen(true)}
+            onClick={() => {
+              setPasswordError(null);
+              setPasswordSuccess(null);
+              setIsPasswordModalOpen(true);
+            }}
             className="bg-[#1da055] text-white px-5 py-2.5 rounded-xl text-xs font-semibold hover:bg-green-600 transition-colors shadow-sm cursor-pointer self-start sm:self-auto"
           >
             Change password
           </button>
         </div>
 
-        {/* Sign out Card */}
         <div className="bg-[#faf9fb] border border-gray-100 rounded-2xl p-4 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
             <h2 className="text-base sm:text-lg font-bold text-gray-800">Sign out</h2>
@@ -235,7 +359,6 @@ export default function ProfileSettingsPage() {
 
       </div>
 
-      {/* --- CHANGE PASSWORD POP-UP MODAL --- */}
       {isPasswordModalOpen && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-md w-full p-6 space-y-6 relative animate-in fade-in zoom-in-95 duration-150">
@@ -252,8 +375,19 @@ export default function ProfileSettingsPage() {
             </div>
 
             <form onSubmit={handleChangePasswordSubmit} className="space-y-4">
-              <p className="text-xs text-gray-500">Use at least 8 characters with a mix of letters and numbers.</p>
+              <p className="text-xs text-gray-500">Use 8-64 characters with letters, numbers, and symbols only.</p>
               
+              {passwordError && (
+                <div className="bg-red-50 border border-red-200 text-red-600 px-4 py-2.5 rounded-xl text-xs font-semibold">
+                  {passwordError}
+                </div>
+              )}
+              {passwordSuccess && (
+                <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-xl text-xs font-semibold">
+                  {passwordSuccess}
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-gray-700">Current Password</label>
                 <input 

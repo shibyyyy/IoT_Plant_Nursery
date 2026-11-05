@@ -116,7 +116,7 @@ export default function LandingPage() {
     <div className="bg-white text-black font-sans w-full selection:bg-green-200">
       
       {/* Navigation Bar - Fixed 72px height */}
-      <nav className="fixed top-0 w-full h-[72px] bg-[#1da055] text-white flex items-center justify-between px-6 z-50">
+      <nav className="fixed top-0 w-full h-18 bg-[#1da055] text-white flex items-center justify-between px-6 z-50">
         <div className="flex items-center">
           <Image 
             src="/assets/logo.png" 
@@ -141,7 +141,7 @@ export default function LandingPage() {
       <main className="w-full">
         
         {/* SECTION 1: Hero */}
-        <section className="min-h-screen pt-[90px] pb-12 px-6 md:px-16 flex flex-col">
+        <section className="min-h-screen pt-22.5 pb-12 px-6 md:px-16 flex flex-col">
           <div className="max-w-6xl w-full mx-auto my-auto grid grid-cols-1 md:grid-cols-2 gap-12 items-center">
             <div className="space-y-6">
               <h1 className="text-5xl md:text-6xl font-extrabold leading-tight tracking-tight">
@@ -204,7 +204,7 @@ export default function LandingPage() {
                 alt="Seedling Graphic" 
                 width={600}
                 height={600}
-                className="w-full max-w-[500px] h-auto object-contain"
+                className="w-full max-w-125 h-auto object-contain"
                 priority
               />
             </div>
@@ -212,7 +212,7 @@ export default function LandingPage() {
         </section>
 
         {/* SECTION 2: Features */}
-        <section id="features" className="min-h-screen pt-[90px] pb-12 px-6 md:px-16 flex flex-col">
+        <section id="features" className="min-h-screen pt-22.5 pb-12 px-6 md:px-16 flex flex-col">
           <div className="max-w-6xl w-full mx-auto my-auto space-y-12">
             <div className="space-y-4">
               <h2 className="text-4xl md:text-5xl font-extrabold tracking-tight">Everything about your seedlings, in one place</h2>
@@ -250,7 +250,7 @@ export default function LandingPage() {
         </section>
 
         {/* SECTION 3: Stats */}
-        <section className="min-h-screen pt-[90px] pb-12 px-6 md:px-16 bg-gray-50/50 flex flex-col">
+        <section className="min-h-screen pt-22.5 pb-12 px-6 md:px-16 bg-gray-50/50 flex flex-col">
           <div className="max-w-6xl w-full mx-auto my-auto grid grid-cols-1 md:grid-cols-3 gap-12 text-center divide-y md:divide-y-0 md:divide-x divide-gray-200">
             <div className="flex flex-col py-8 md:py-0">
               <span className="text-5xl font-extrabold tracking-tight mb-2">24/7</span>
@@ -268,7 +268,7 @@ export default function LandingPage() {
         </section>
 
         {/* SECTION 4: Objectives */}
-        <section id="objectives" className="min-h-screen pt-[90px] pb-12 px-6 md:px-16 flex flex-col">
+        <section id="objectives" className="min-h-screen pt-22.5 pb-12 px-6 md:px-16 flex flex-col">
           <div className="max-w-4xl w-full mx-auto my-auto flex flex-col items-center text-center space-y-12">
             <div className="space-y-4">
               <h2 className="text-4xl md:text-5xl font-extrabold tracking-tight">Our objectives</h2>
@@ -279,7 +279,7 @@ export default function LandingPage() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full text-left">
               <div className="border-2 border-green-100 bg-white p-6 rounded-2xl shadow-sm flex gap-4">
-                <svg className="w-6 h-6 text-green-500 flex-shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                <svg className="w-6 h-6 text-green-500 shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                 </svg>
                 <div>
@@ -289,7 +289,7 @@ export default function LandingPage() {
               </div>
               
               <div className="border-2 border-green-100 bg-white p-6 rounded-2xl shadow-sm flex gap-4">
-                <svg className="w-6 h-6 text-green-500 flex-shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                <svg className="w-6 h-6 text-green-500 shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                 </svg>
                 <div>
@@ -299,7 +299,7 @@ export default function LandingPage() {
               </div>
 
               <div className="border-2 border-green-100 bg-white p-6 rounded-2xl shadow-sm flex gap-4">
-                <svg className="w-6 h-6 text-green-500 flex-shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                <svg className="w-6 h-6 text-green-500 shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                 </svg>
                 <div>
@@ -309,7 +309,7 @@ export default function LandingPage() {
               </div>
 
               <div className="border-2 border-green-100 bg-white p-6 rounded-2xl shadow-sm flex gap-4">
-                <svg className="w-6 h-6 text-green-500 flex-shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                <svg className="w-6 h-6 text-green-500 shrink-0 mt-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                 </svg>
                 <div>
@@ -322,7 +322,7 @@ export default function LandingPage() {
         </section>
 
         {/* SECTION 5: CTA & Footer */}
-        <section className="min-h-screen pt-[90px] pb-6 px-6 flex flex-col">
+        <section className="min-h-screen pt-22.5 pb-6 px-6 flex flex-col">
           <div className="flex-1 flex flex-col items-center justify-center w-full text-center space-y-8 my-auto">
             <h2 className="text-4xl md:text-5xl font-extrabold tracking-tight">Ready to check your seedlings?</h2>
             <Link href="/login" className="bg-black text-white px-10 py-3 rounded-full font-medium hover:bg-gray-800 transition-colors">

@@ -3,8 +3,14 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { ResponsiveContainer, AreaChart, Area, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
-import { useSettings } from './SettingsContext';
-import { fetchDashboardDataAction } from './actions';
+import { 
+  useSettings,
+  getDescriptiveTemperature,
+  getDescriptiveSoilMoisture,
+  getDescriptiveRain,
+  getDescriptiveWaterLevel
+} from './SettingsContext';
+import { fetchDashboardDataAction, updatePlantNameAction } from './actions';
 
 const metricConfig = {
   'Temperature': { color: '#b92b27', unit: '°C', domain: ['auto', 'auto'] as [any, any], tickFormatter: (val: number) => `${val}°C`, dataKey: 'temperature' },
@@ -20,17 +26,22 @@ export default function DashboardPage() {
   const [loadingDb, setLoadingDb] = useState(true);
   
   const [username, setUsername] = useState('Loading...');
+  const [nurseryName, setNurseryName] = useState('Letsugas');
   
   const [latestStats, setLatestStats] = useState({
     temperature: 24.0,
     soil: 65,
     rain: 0,
-    water_lvl: 50
+    water_lvl: 50,
+    plant: 'Letsugas'
   });
 
   const [chartHistory, setChartHistory] = useState<any[]>([]);
   const [metricFilter, setMetricFilter] = useState<'Temperature' | 'Soil Moisture' | 'Rain' | 'Water Tank'>('Temperature');
   
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [tempName, setTempName] = useState('Letsugas');
+
   const isFetchingRef = useRef(false);
 
   useEffect(() => {
@@ -45,6 +56,7 @@ export default function DashboardPage() {
         if (res.success) {
           setUsername(res.username);
           setLatestStats(res.latestStats);
+          setNurseryName(res.latestStats.plant || 'Letsugas');
           setChartHistory(res.chartHistory);
         }
       } catch (err) {
@@ -57,7 +69,6 @@ export default function DashboardPage() {
 
     loadData();
 
-    // Poll every 5 seconds instead of 1s to ensure stability
     const intervalId = setInterval(() => {
       loadData();
     }, 5000);
@@ -66,15 +77,42 @@ export default function DashboardPage() {
 
   }, [metricFilter]);
 
-  const [nurseryName, setNurseryName] = useState('Letsugas');
-  const [isEditingName, setIsEditingName] = useState(false);
-  const [tempName, setTempName] = useState('Letsugas');
-
   const startEditing = () => { setTempName(nurseryName); setIsEditingName(true); };
-  const handleSaveName = () => { if (tempName.trim()) setNurseryName(tempName.trim()); setIsEditingName(false); };
+  
+  const handleSaveName = async () => { 
+    if (tempName.trim()) {
+      const newPlant = tempName.trim();
+      setNurseryName(newPlant);
+      setIsEditingName(false);
+      
+      const res = await updatePlantNameAction(newPlant);
+      if (!res.success) {
+        alert('Failed to update plant name in database.');
+      }
+    } else {
+      setIsEditingName(false);
+    }
+  };
+
   const handleCancelEdit = () => { setTempName(nurseryName); setIsEditingName(false); };
 
   const { color: graphColor, unit: graphUnit, domain: graphDomain, tickFormatter } = metricConfig[metricFilter];
+
+  const tempText = loadingDb 
+    ? '...' : (readingStyle === 'Statistical' ? `${latestStats.temperature} °C` : getDescriptiveTemperature(latestStats.temperature));
+  const soilText = loadingDb 
+    ? '...' : (readingStyle === 'Statistical' ? `${latestStats.soil}%` : getDescriptiveSoilMoisture(latestStats.soil));
+  const rainText = loadingDb 
+    ? '...' : (readingStyle === 'Statistical' ? (latestStats.rain > 0 ? '1' : '0') : getDescriptiveRain(latestStats.rain));
+  const waterText = loadingDb 
+    ? '...' : (readingStyle === 'Statistical' ? `${latestStats.water_lvl}%` : getDescriptiveWaterLevel(latestStats.water_lvl));
+
+  const getTextSizeClass = (text: string) => {
+    if (text === '...' || readingStyle === 'Statistical') return 'text-3xl sm:text-4xl';
+    if (text.length > 20) return 'text-lg sm:text-xl leading-snug break-words';
+    if (text.length > 10) return 'text-xl sm:text-2xl leading-tight break-words';
+    return 'text-2xl sm:text-3xl leading-tight break-words';
+  };
 
   return (
     <main className="p-4 sm:p-8 space-y-6 sm:space-y-8 flex-1">
@@ -100,35 +138,33 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* METRIC CARDS */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-        <div className="bg-[#b92b27] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36">
+        <div className="bg-[#b92b27] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden">
           <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
-          <span className="text-3xl sm:text-4xl font-extrabold tracking-tight">
-            {loadingDb ? '...' : (readingStyle === 'Statistical' ? `${latestStats.temperature} °C` : (latestStats.temperature > 26 ? 'Maaraw' : 'Mainit'))}
+          <span className={`font-extrabold tracking-tight ${getTextSizeClass(tempText)}`}>
+            {tempText}
           </span>
         </div>
-        <div className="bg-[#d9822b] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36">
+        <div className="bg-[#d9822b] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden">
           <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
-          <span className="text-3xl sm:text-4xl font-extrabold tracking-tight">
-            {loadingDb ? '...' : (readingStyle === 'Statistical' ? `${latestStats.soil}%` : (latestStats.soil < 40 ? 'Kailangan ng tubig' : 'Basa'))}
+          <span className={`font-extrabold tracking-tight ${getTextSizeClass(soilText)}`}>
+            {soilText}
           </span>
         </div>
-        <div className="bg-[#3b4cb8] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36">
+        <div className="bg-[#3b4cb8] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden">
           <span className="text-xs font-medium uppercase opacity-95">Rain</span>
-          <span className="text-3xl sm:text-4xl font-extrabold tracking-tight">
-            {loadingDb ? '...' : (readingStyle === 'Statistical' ? (latestStats.rain > 0 ? '1' : '0') : (latestStats.rain > 0 ? 'Raining' : 'Sunny'))}
+          <span className={`font-extrabold tracking-tight ${getTextSizeClass(rainText)}`}>
+            {rainText}
           </span>
         </div>
-        <div className="bg-[#788475] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36">
+        <div className="bg-[#788475] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden">
           <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
-          <span className="text-3xl sm:text-4xl font-extrabold tracking-tight">
-            {loadingDb ? '...' : (readingStyle === 'Statistical' ? `${latestStats.water_lvl}%` : (latestStats.water_lvl < 20 ? 'Karis' : 'Kalahati'))}
+          <span className={`font-extrabold tracking-tight ${getTextSizeClass(waterText)}`}>
+            {waterText}
           </span>
         </div>
       </div>
 
-      {/* ENVIRONMENT TRENDS */}
       <div className="bg-white border border-gray-100 rounded-2xl p-4 sm:p-6 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4 mb-6">
           <div>

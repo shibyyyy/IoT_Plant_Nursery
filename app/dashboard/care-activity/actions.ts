@@ -4,7 +4,7 @@
 import { createClient } from '@supabase/supabase-js';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 const avatarColors = [
@@ -28,24 +28,23 @@ export async function fetchCareActivitiesAction() {
       return { success: false, activities: [], users: [] };
     }
 
-    // 2. Fetch UserAcc rows to map usernames and profile images
+    // 2. Fetch UserAcc rows matching your exact schema columns (AccID, username, email, role, profile)
     const { data: usersData, error: userError } = await supabase
       .from('UserAcc')
-      .select('*');
+      .select('AccID, username, profile');
 
     if (userError) {
       console.error('Error fetching UserAcc:', userError);
     }
 
-    // Create a lookup map using AccID or id
+    // Create a lookup map using AccID
     const userMap = new Map();
     if (usersData) {
       usersData.forEach((u: any) => {
-        const userId = u.AccID ?? u.id;
-        if (userId !== undefined) {
-          userMap.set(Number(userId), {
-            username: u.username || u.name || `User #${userId}`,
-            image: u.image || u.avatar || null,
+        if (u.AccID !== undefined) {
+          userMap.set(Number(u.AccID), {
+            username: u.username || `User #${u.AccID}`,
+            image: u.profile || null,
           });
         }
       });
@@ -64,7 +63,7 @@ export async function fetchCareActivitiesAction() {
       const userImage = userInfo?.image || null;
 
       return {
-        id: item.id,
+        id: item.id || item.CareActID,
         user: username,
         userImage: userImage,
         description: item.desc || 'No description provided',

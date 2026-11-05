@@ -4,10 +4,9 @@
 import { createClient } from '@supabase/supabase-js';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
 const supabase = createClient(supabaseUrl, supabaseKey);
 
-// Define avatar colors for a consistent look
 const roleColors: Record<string, string> = {
   'admin': 'bg-purple-100 text-purple-700',
   'staff': 'bg-emerald-100 text-emerald-700',
@@ -16,7 +15,7 @@ const roleColors: Record<string, string> = {
 
 export async function fetchAuditLogsAction() {
   try {
-    // 1. Fetch from the Audit table and embed the UserAcc details
+    // Fetch Audit table and embed UserAcc details including 'profile'
     const { data: auditData, error: auditError } = await supabase
       .from('Audit')
       .select(`
@@ -27,7 +26,8 @@ export async function fetchAuditLogsAction() {
         UserAcc (
           username,
           email,
-          role
+          role,
+          profile
         )
       `)
       .order('created_at', { ascending: false });
@@ -37,7 +37,6 @@ export async function fetchAuditLogsAction() {
       return { success: false, logs: [] };
     }
 
-    // 2. Format the logs for the UI
     const formattedLogs = auditData.map((log: any) => {
       const dateObj = new Date(log.created_at);
       const timeStr = isNaN(dateObj.getTime())
@@ -46,10 +45,10 @@ export async function fetchAuditLogsAction() {
           ' · ' +
           dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-      // Determine user information safely
       const username = log.UserAcc?.username || `User ID: ${log.AccID || 'Unknown'}`;
       const email = log.UserAcc?.email || 'N/A';
       const role = log.UserAcc?.role || 'User';
+      const profile = log.UserAcc?.profile || null; // <--- profile image data or URL
       
       const initials = username
         .split(' ')
@@ -60,7 +59,6 @@ export async function fetchAuditLogsAction() {
 
       const avatarBg = roleColors[role.toLowerCase()] || roleColors['default'];
 
-      // Categorize based on description text
       let category = 'System Event';
       if (log.desc) {
          const descLower = String(log.desc).toLowerCase();
@@ -78,6 +76,7 @@ export async function fetchAuditLogsAction() {
         category: category,
         user: username,
         email: email,
+        profile: profile, // <--- added profile field
         initials: initials,
         avatarBg: avatarBg,
         rawDate: log.created_at

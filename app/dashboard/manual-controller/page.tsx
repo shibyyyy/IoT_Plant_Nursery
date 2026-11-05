@@ -1,124 +1,73 @@
 // app/dashboard/manual-controller/page.tsx
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { createClient } from '@supabase/supabase-js';
+import React, { useState, useEffect, useCallback } from 'react';
 import { ResponsiveContainer, AreaChart, Area, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
-import { logCareActivityAction, handleModeToggleAction } from './actions';
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseKey);
+import { logCareActivityAction, handleModeToggleAction, getGlobalManualStateAction, fetchTelemetryAction } from './actions';
 
 const metricConfig: Record<string, { unit: string, domain: [any, any], tickFormatter: (val: number) => string, safeText: string, dangerText: string }> = {
-  'Temperature': { 
-    unit: '°C', 
-    domain: ['auto', 'auto'], 
-    tickFormatter: (val: number) => `${val}°C`,
-    safeText: '22–28°C',
-    dangerText: '> 32°C'
-  },
-  'Soil Moisture': { 
-    unit: '%', 
-    domain: [0, 100], 
-    tickFormatter: (val: number) => `${val}%`,
-    safeText: '50–70%',
-    dangerText: '< 30% or > 80%'
-  },
-  'Rain Detection': { 
-    unit: '', 
-    domain: [0, 1], 
-    tickFormatter: (val: number) => val === 1 ? 'Raining' : 'Sunny',
-    safeText: 'Sunny',
-    dangerText: 'Raining'
-  },
-  'Water Reservoir': { 
-    unit: '%', 
-    domain: [0, 100], 
-    tickFormatter: (val: number) => `${val}%`,
-    safeText: '> 40%',
-    dangerText: '< 30%'
-  }
+  'Temperature': { unit: '°C', domain: ['auto', 'auto'], tickFormatter: (val: number) => `${val}°C`, safeText: '22–28°C', dangerText: '> 32°C' },
+  'Soil Moisture': { unit: '%', domain: [0, 100], tickFormatter: (val: number) => `${val}%`, safeText: '50–70%', dangerText: '< 30% or > 80%' },
+  'Rain Detection': { unit: '', domain: [0, 1], tickFormatter: (val: number) => val === 1 ? 'Raining' : 'Sunny', safeText: 'Sunny', dangerText: 'Raining' },
+  'Water Reservoir': { unit: '%', domain: [0, 100], tickFormatter: (val: number) => `${val}%`, safeText: '> 40%', dangerText: '< 30%' }
 };
 
 export default function ManualControllerPage() {
   const [isMounted, setIsMounted] = useState(false);
-  const [isManualControl, setIsManualControl] = useState(true);
+  const [isManualControl, setIsManualControl] = useState(false);
+  const [isLockedByOther, setIsLockedByOther] = useState(false);
+  const [lockHolderName, setLockHolderName] = useState<string | null>(null);
+
   const [pumpState, setPumpState] = useState(false);
   const [pumpTimer, setPumpTimer] = useState(30);
   const [shadeState, setShadeState] = useState(false);
   const [powerState, setPowerState] = useState(false);
-  
-  const [currentAccID, setCurrentAccID] = useState<number>(1);
 
-  // Graph & Telemetry state
   const [selectedParameter, setSelectedParameter] = useState<'Temperature' | 'Soil Moisture' | 'Rain Detection' | 'Water Reservoir'>('Temperature');
   const [selectedTimeline, setSelectedTimeline] = useState('24h');
-  const [envData, setEnvData] = useState<any[]>([]);
+  const [chartHistory, setChartHistory] = useState<any[]>([]);
   const [isFetching, setIsFetching] = useState(true);
 
-  // Load from localStorage only after component mounts on client to avoid hydration mismatch
-  useEffect(() => {
-    setIsMounted(true);
-
-    if (typeof window !== 'undefined') {
-      const savedManual = localStorage.getItem('sproutly_isManualControl');
-      if (savedManual !== null) setIsManualControl(JSON.parse(savedManual));
-
-      const savedPump = localStorage.getItem('sproutly_pumpState');
-      if (savedPump !== null) setPumpState(JSON.parse(savedPump));
-
-      const savedTimer = localStorage.getItem('sproutly_pumpTimer');
-      if (savedTimer !== null) setPumpTimer(JSON.parse(savedTimer));
-
-      const savedShade = localStorage.getItem('sproutly_shadeState');
-      if (savedShade !== null) setShadeState(JSON.parse(savedShade));
-
-      const savedPower = localStorage.getItem('sproutly_powerState');
-      if (savedPower !== null) setPowerState(JSON.parse(savedPower));
-    }
-
-    async function fetchUserAcc() {
-      function getCookie(name: string) {
-        const value = `; ${document.cookie}`;
-        const parts = value.split(`; ${name}=`);
-        if (parts.length === 2) return parts.pop()?.split(';').shift();
-      }
-
-      const loggedInUsername = getCookie('sproutly_session') || 'admin';
-      const { data } = await supabase
-        .from('UserAcc')
-        .select('AccID')
-        .eq('username', loggedInUsername)
-        .maybeSingle();
-
-      if (data) {
-        setCurrentAccID(data.AccID);
+  const syncGlobalManualState = useCallback(async () => {
+    const res = await getGlobalManualStateAction();
+    if (res.success) {
+      if (res.isManualActive) {
+        if (res.holderAccID === res.currentAccID) {
+          setIsManualControl(true);
+          setIsLockedByOther(false);
+        } else {
+          setIsManualControl(false);
+          setIsLockedByOther(true);
+          setLockHolderName(res.holderUsername || 'Another user');
+        }
+      } else {
+        setIsManualControl(false);
+        setIsLockedByOther(false);
+        setLockHolderName(null);
       }
     }
-
-    fetchUserAcc();
   }, []);
 
-  // Sync state changes to localStorage whenever they update
   useEffect(() => {
-    if (!isMounted) return;
-    localStorage.setItem('sproutly_isManualControl', JSON.stringify(isManualControl));
-    localStorage.setItem('sproutly_pumpState', JSON.stringify(pumpState));
-    localStorage.setItem('sproutly_pumpTimer', JSON.stringify(pumpTimer));
-    localStorage.setItem('sproutly_shadeState', JSON.stringify(shadeState));
-    localStorage.setItem('sproutly_powerState', JSON.stringify(powerState));
-  }, [isMounted, isManualControl, pumpState, pumpTimer, shadeState, powerState]);
+    setIsMounted(true);
+    syncGlobalManualState();
+
+    const intervalId = setInterval(() => {
+      syncGlobalManualState();
+    }, 3000);
+
+    return () => clearInterval(intervalId);
+  }, [syncGlobalManualState]);
 
   const handleTogglePump = async () => {
-    if (!isManualControl) return;
+    if (!isManualControl || isLockedByOther) return;
     const newState = !pumpState;
     setPumpState(newState);
-    await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`, currentAccID);
+    await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
   };
 
   const handleAdjustTimer = async (amount: number) => {
-    if (!isManualControl) return;
+    if (!isManualControl || isLockedByOther) return;
     let newTimer = pumpTimer;
     setPumpTimer(prev => {
       const newVal = prev + amount;
@@ -126,91 +75,58 @@ export default function ManualControllerPage() {
       return newTimer;
     });
     if (newTimer !== pumpTimer) {
-      await logCareActivityAction(`Water pump timer adjusted to ${newTimer} seconds`, currentAccID);
+      await logCareActivityAction(`Water pump timer adjusted to ${newTimer} seconds`);
     }
   };
 
   const handleTogglePower = async () => {
-    if (!isManualControl) return;
+    if (!isManualControl || isLockedByOther) return;
     const newState = !powerState;
     setPowerState(newState);
-    await logCareActivityAction(`Main Power Switch turned ${newState ? 'ON' : 'OFF'}`, currentAccID);
+    await logCareActivityAction(`Main Power Switch turned ${newState ? 'ON' : 'OFF'}`);
   };
 
   const handleToggleShade = async () => {
-    if (!isManualControl) return;
+    if (!isManualControl || isLockedByOther) return;
     const newState = !shadeState;
     setShadeState(newState);
-    await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`, currentAccID);
+    await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`);
   };
 
   const handleToggleMode = async () => {
-    const newState = !isManualControl;
-    setIsManualControl(newState);
+    if (isLockedByOther) return;
 
+    const newState = !isManualControl;
+    const res = await handleModeToggleAction(newState);
+
+    if (!res.success) {
+      alert(res.error);
+      return;
+    }
+
+    setIsManualControl(newState);
     if (!newState) {
       setPumpState(false);
       setShadeState(false);
       setPowerState(false);
     }
-
-    await handleModeToggleAction(newState, currentAccID);
+    await syncGlobalManualState();
   };
 
-  const fetchTelemetry = async () => {
-    try {
-      const now = new Date();
-      let timeAgo = new Date();
-      if (selectedTimeline === '1h') timeAgo.setHours(now.getHours() - 1);
-      if (selectedTimeline === '6h') timeAgo.setHours(now.getHours() - 6);
-      if (selectedTimeline === '24h') timeAgo.setHours(now.getHours() - 24);
-      if (selectedTimeline === '7d') timeAgo.setDate(now.getDate() - 7);
-
-      const { data, error } = await supabase
-        .from('EnvParam')
-        .select('*')
-        .gte('created_at', timeAgo.toISOString())
-        .order('created_at', { ascending: false })
-        .limit(50);
-
-      if (!error && data) {
-        setEnvData(data.reverse());
-      } else {
-        console.error('Error fetching telemetry:', error);
-      }
-    } catch (err) {
-      console.error('Unexpected error fetching telemetry:', err);
-    } finally {
-      setIsFetching(false);
+  const loadTelemetry = useCallback(async () => {
+    const res = await fetchTelemetryAction(selectedTimeline, selectedParameter);
+    if (res.success) {
+      setChartHistory(res.chartHistory);
     }
-  };
+    setIsFetching(false);
+  }, [selectedTimeline, selectedParameter]);
 
   useEffect(() => {
     setIsFetching(true);
-    fetchTelemetry();
-    const intervalId = setInterval(fetchTelemetry, 10000);
+    loadTelemetry();
+    const intervalId = setInterval(loadTelemetry, 10000);
     return () => clearInterval(intervalId);
-  }, [selectedTimeline]); 
-
-  const getParamValue = (record: any, param: string) => {
-    switch (param) {
-      case 'Temperature': return record.temperature || record.temp || record.Temp || 0;
-      case 'Soil Moisture': return record.soil || record.soil_moisture || record.soilMoisture || 0;
-      case 'Rain Detection': return record.rain || record.rain_detection || record.rainDetection || 0;
-      case 'Water Reservoir': return record.water_lvl || record.water_level || record.water_reservoir || 0;
-      default: return 0;
-    }
-  };
-
-  const chartHistory = envData.map(record => {
-    const date = new Date(record.created_at);
-    return {
-      time: selectedTimeline === '7d' 
-        ? `${date.getDate()}/${date.getMonth() + 1}` 
-        : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      value: getParamValue(record, selectedParameter),
-    };
-  });
+  }, [loadTelemetry]); 
 
   const getDynamicGraphColor = (param: string, history: any[]) => {
     if (history.length === 0) return '#22c55e';
@@ -244,9 +160,7 @@ export default function ManualControllerPage() {
   const activeGraphColor = getDynamicGraphColor(selectedParameter, chartHistory);
   const { unit: graphUnit, domain: graphDomain, tickFormatter, safeText, dangerText } = metricConfig[selectedParameter];
 
-  if (!isMounted) {
-    return null; // Prevent server/client render mismatch during initial hydration
-  }
+  if (!isMounted) return null;
 
   return (
     <main className="p-4 sm:p-8 space-y-6 sm:space-y-8 flex-1 bg-gray-50/30">
@@ -262,18 +176,26 @@ export default function ManualControllerPage() {
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
           </svg>
           <span className="font-bold text-xs sm:text-sm text-gray-800">
-            {isManualControl ? "You're in manual control" : "You're in automatic mode (Controls Disabled)"}
+            {isLockedByOther 
+              ? `${lockHolderName} is currently in manual control. Manual controls disabled.` 
+              : isManualControl 
+              ? "You're in manual control" 
+              : "You're in automatic mode (Controls Disabled)"}
           </span>
         </div>
         <div className="flex items-center justify-between sm:justify-end space-x-3 border-t sm:border-t-0 pt-2 sm:pt-0 border-green-200">
           <span className="text-[10px] sm:text-xs font-extrabold text-gray-800 uppercase tracking-wider">Automatic - Manual</span>
-          <button onClick={handleToggleMode} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none shrink-0 cursor-pointer ${isManualControl ? 'bg-green-500' : 'bg-gray-300'}`}>
+          <button 
+            onClick={handleToggleMode} 
+            disabled={isLockedByOther}
+            className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none shrink-0 cursor-pointer ${isLockedByOther ? 'opacity-50 cursor-not-allowed bg-gray-300' : isManualControl ? 'bg-green-500' : 'bg-gray-300'}`}
+          >
             <div className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${isManualControl ? 'translate-x-5' : 'translate-x-0'}`} />
           </button>
         </div>
       </div>
 
-      <div className={`transition-opacity duration-300 ${!isManualControl ? 'opacity-50 pointer-events-none select-none' : ''}`}>
+      <div className={`transition-opacity duration-300 ${!isManualControl || isLockedByOther ? 'opacity-50 pointer-events-none select-none' : ''}`}>
         <h2 className="text-base sm:text-lg font-extrabold text-gray-900 mb-4">Equipment controls</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
           
@@ -286,7 +208,7 @@ export default function ManualControllerPage() {
                   {pumpState ? 'ON' : 'OFF'}
                 </span>
                 <div className="h-4 w-px bg-gray-200 mx-1"></div>
-                <button onClick={handleTogglePump} disabled={!isManualControl} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${pumpState ? 'bg-green-500' : 'bg-gray-200'}`}>
+                <button onClick={handleTogglePump} disabled={!isManualControl || isLockedByOther} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${pumpState ? 'bg-green-500' : 'bg-gray-200'}`}>
                   <div className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${pumpState ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
               </div>
@@ -295,9 +217,9 @@ export default function ManualControllerPage() {
             <div className="flex justify-between items-end mt-auto">
               <span className="text-xl sm:text-2xl font-extrabold text-gray-900">0.5 L/min</span>
               <div className="flex items-center border border-gray-200 rounded-lg overflow-hidden h-9 sm:h-10 shadow-sm bg-white">
-                <button onClick={() => handleAdjustTimer(-5)} disabled={!isManualControl} className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer">-</button>
-                <span className="px-3 h-full flex items-center justify-center text-xs sm:text-sm font-bold text-gray-800 border-x border-gray-200 min-w-[50px]">{pumpTimer} s</span>
-                <button onClick={() => handleAdjustTimer(5)} disabled={!isManualControl} className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer">+</button>
+                <button onClick={() => handleAdjustTimer(-5)} disabled={!isManualControl || isLockedByOther} className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer">-</button>
+                <span className="px-3 h-full flex items-center justify-center text-xs sm:text-sm font-bold text-gray-800 border-x border-gray-200 min-w-12.5">{pumpTimer} s</span>
+                <button onClick={() => handleAdjustTimer(5)} disabled={!isManualControl || isLockedByOther} className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer">+</button>
               </div>
             </div>
           </div>
@@ -311,7 +233,7 @@ export default function ManualControllerPage() {
                   {powerState ? 'ON' : 'OFF'}
                 </span>
                 <div className="h-4 w-px bg-gray-200 mx-1"></div>
-                <button onClick={handleTogglePower} disabled={!isManualControl} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${powerState ? 'bg-green-500' : 'bg-gray-200'}`}>
+                <button onClick={handleTogglePower} disabled={!isManualControl || isLockedByOther} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${powerState ? 'bg-green-500' : 'bg-gray-200'}`}>
                   <div className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${powerState ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
               </div>
@@ -331,7 +253,7 @@ export default function ManualControllerPage() {
                   {shadeState ? 'RUNNING' : 'CLOSED'}
                 </span>
                 <div className="h-4 w-px bg-gray-200 mx-1"></div>
-                <button onClick={handleToggleShade} disabled={!isManualControl} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${shadeState ? 'bg-green-500' : 'bg-gray-200'}`}>
+                <button onClick={handleToggleShade} disabled={!isManualControl || isLockedByOther} className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${shadeState ? 'bg-green-500' : 'bg-gray-200'}`}>
                   <div className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${shadeState ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
               </div>

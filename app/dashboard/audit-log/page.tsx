@@ -12,6 +12,7 @@ interface AuditLogItem {
   category: string;
   user: string;
   email: string;
+  profile: string | null;
   initials: string;
   avatarBg: string;
 }
@@ -23,7 +24,10 @@ export default function AuditLogPage() {
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Fetch audit logs on mount and poll for updates
+  // Pagination state (5 items per page)
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 5;
+
   useEffect(() => {
     async function loadData() {
       const res = await fetchAuditLogsAction();
@@ -35,7 +39,7 @@ export default function AuditLogPage() {
 
     loadData();
 
-    // Auto-refresh interval every 3 seconds
+    // Polling interval set to 3 seconds for updates
     const intervalId = setInterval(() => {
       loadData();
     }, 3000);
@@ -43,7 +47,11 @@ export default function AuditLogPage() {
     return () => clearInterval(intervalId);
   }, []);
 
-  // Filter logic based on search input and role dropdown
+  // Reset to page 1 whenever filters change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, roleFilter]);
+
   const filteredLogs = auditLogs.filter((log) => {
     const matchesSearch = 
       log.notification.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -56,133 +64,173 @@ export default function AuditLogPage() {
     return matchesSearch && matchesRole;
   });
 
+  // Pagination calculations
+  const totalPages = Math.ceil(filteredLogs.length / itemsPerPage) || 1;
+  const startIndex = (currentPage - 1) * itemsPerPage;
+  const currentLogs = filteredLogs.slice(startIndex, startIndex + itemsPerPage);
+
   return (
-    <main className="p-4 sm:p-8 space-y-6 flex-1 bg-gray-50/30">
+    <main className="p-4 sm:p-8 space-y-6 flex-1 bg-gray-50/30 min-h-screen flex flex-col justify-between">
       
-      {/* Breadcrumb & Header */}
-      <div className="space-y-1">
-        <div className="text-xs text-gray-400 font-medium">
-          Administration <span className="mx-1">›</span> <span className="text-gray-600">Global reports</span>
-        </div>
-        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">Audit Log</h1>
-        <p className="text-xs sm:text-sm text-gray-500">
-          Every notification in the system and the user who triggered it.
-        </p>
-      </div>
-
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
-        
-        {/* Search Input */}
-        <div className="relative flex-1 max-w-md">
-          <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 pointer-events-none text-gray-400">
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
-          </span>
-          <input 
-            type="text" 
-            placeholder="Search notification and user" 
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-10 pr-4 py-2 bg-gray-50/50 border border-gray-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-green-500 focus:bg-white transition-all"
-          />
+      <div className="space-y-6">
+        <div className="space-y-1">
+          <div className="text-xs text-gray-400 font-medium">
+            Administration <span className="mx-1">›</span> <span className="text-gray-600">Global reports</span>
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">Audit Log</h1>
+          <p className="text-xs sm:text-sm text-gray-500">
+            Every notification in the system and the user who triggered it.
+          </p>
         </div>
 
-        {/* Filters */}
-        <div className="flex items-center space-x-3">
-          <select 
-            value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value)}
-            className="bg-gray-50/50 border border-gray-200 text-gray-700 text-xs sm:text-sm rounded-xl px-3 py-2 outline-none font-medium cursor-pointer focus:ring-2 focus:ring-green-500"
-          >
-            <option value="All roles">All roles</option>
-            <option value="Admin">Admin</option>
-            <option value="Staff">Staff</option>
-          </select>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
+          <div className="relative flex-1 max-w-md">
+            <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 pointer-events-none text-gray-400">
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+            </span>
+            <input 
+              type="text" 
+              placeholder="Search notification and user" 
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-10 pr-4 py-2 bg-gray-50/50 border border-gray-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-green-500 focus:bg-white transition-all"
+            />
+          </div>
 
-          <button 
-            type="button" 
-            onClick={() => { setSearchQuery(''); setRoleFilter('All roles'); }}
-            className="text-xs font-semibold text-gray-500 hover:text-black px-3 py-2 border border-gray-200 rounded-xl bg-gray-50/50 transition-colors"
-          >
-            Reset
-          </button>
+          <div className="flex items-center space-x-3">
+            <select 
+              value={roleFilter}
+              onChange={(e) => setRoleFilter(e.target.value)}
+              className="bg-gray-50/50 border border-gray-200 text-gray-700 text-xs sm:text-sm rounded-xl px-3 py-2 outline-none font-medium cursor-pointer focus:ring-2 focus:ring-green-500"
+            >
+              <option value="All roles">All roles</option>
+              <option value="Admin">Admin</option>
+              <option value="Staff">Staff</option>
+            </select>
+
+            <button 
+              type="button" 
+              onClick={() => { setSearchQuery(''); setRoleFilter('All roles'); }}
+              className="text-xs font-semibold text-gray-500 hover:text-black px-3 py-2 border border-gray-200 rounded-xl bg-gray-50/50 transition-colors cursor-pointer"
+            >
+              Reset
+            </button>
+          </div>
         </div>
 
-      </div>
-
-      {/* Audit Log Table */}
-      <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[600px]">
-            <thead>
-              <tr className="border-b border-gray-100 text-[11px] font-bold text-gray-400 uppercase tracking-wider bg-gray-50/50">
-                <th className="py-3.5 px-6">Date & Time</th>
-                <th className="py-3.5 px-6">Role</th>
-                <th className="py-3.5 px-6">Notification</th>
-                <th className="py-3.5 px-6">Triggered By</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100 text-xs sm:text-sm">
-              {isLoading ? (
-                <tr>
-                  <td colSpan={4} className="py-12 text-center text-gray-400 font-medium text-sm">
-                    Loading audit logs...
-                  </td>
+        <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[600px]">
+              <thead>
+                <tr className="border-b border-gray-100 text-[11px] font-bold text-gray-400 uppercase tracking-wider bg-gray-50/50">
+                  <th className="py-3.5 px-6">Date & Time</th>
+                  <th className="py-3.5 px-6">Role</th>
+                  <th className="py-3.5 px-6">Notification</th>
+                  <th className="py-3.5 px-6">Triggered By</th>
                 </tr>
-              ) : filteredLogs.length > 0 ? (
-                filteredLogs.map((log) => (
-                  <tr key={log.id} className="hover:bg-gray-50/60 transition-colors">
-                    
-                    {/* Date & Time */}
-                    <td className="py-4 px-6 text-gray-600 font-medium whitespace-nowrap">
-                      {log.dateTime}
+              </thead>
+              <tbody className="divide-y divide-gray-100 text-xs sm:text-sm">
+                {isLoading ? (
+                  <tr>
+                    <td colSpan={4} className="py-12 text-center text-gray-400 font-medium text-sm">
+                      Loading audit logs...
                     </td>
-
-                    {/* Role Tag */}
-                    <td className="py-4 px-6 whitespace-nowrap">
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                        log.role.toLowerCase() === 'admin' 
-                          ? 'bg-purple-50 text-purple-700 border border-purple-200/60' 
-                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
-                      }`}>
-                        {log.role}
-                      </span>
-                    </td>
-
-                    {/* Notification Description */}
-                    <td className="py-4 px-6">
-                      <p className="font-semibold text-gray-900">{log.notification}</p>
-                      <p className="text-[11px] text-gray-400 font-medium mt-0.5">{log.category}</p>
-                    </td>
-
-                    {/* Triggered By User Profile */}
-                    <td className="py-4 px-6 whitespace-nowrap">
-                      <div className="flex items-center space-x-3">
-                        <div className={`w-8 h-8 rounded-full font-bold flex items-center justify-center text-xs shrink-0 ${log.avatarBg}`}>
-                          {log.initials}
-                        </div>
-                        <div>
-                          <p className="font-bold text-gray-900 text-xs">{log.user}</p>
-                          <p className="text-[11px] text-gray-400">{log.email}</p>
-                        </div>
-                      </div>
-                    </td>
-
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={4} className="py-12 text-center text-gray-400 text-sm font-medium">
-                    No audit logs found matching your criteria.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                ) : currentLogs.length > 0 ? (
+                  currentLogs.map((log) => (
+                    <tr key={log.id} className="hover:bg-gray-50/60 transition-colors">
+                      
+                      <td className="py-4 px-6 text-gray-600 font-medium whitespace-nowrap">
+                        {log.dateTime}
+                      </td>
+
+                      <td className="py-4 px-6 whitespace-nowrap">
+                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                          log.role.toLowerCase() === 'admin' 
+                            ? 'bg-purple-50 text-purple-700 border border-purple-200/60' 
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
+                        }`}>
+                          {log.role}
+                        </span>
+                      </td>
+
+                      <td className="py-4 px-6">
+                        <p className="font-semibold text-gray-900">{log.notification}</p>
+                        <p className="text-[11px] text-gray-400 font-medium mt-0.5">{log.category}</p>
+                      </td>
+
+                      <td className="py-4 px-6 whitespace-nowrap">
+                        <div className="flex items-center space-x-3">
+                          {log.profile ? (
+                            <img 
+                              src={log.profile} 
+                              alt={log.user} 
+                              className="w-8 h-8 rounded-full object-cover border border-gray-200 shrink-0" 
+                            />
+                          ) : (
+                            <div className={`w-8 h-8 rounded-full font-bold flex items-center justify-center text-xs shrink-0 ${log.avatarBg}`}>
+                              {log.initials}
+                            </div>
+                          )}
+                          <div>
+                            <p className="font-bold text-gray-900 text-xs">{log.user}</p>
+                            <p className="text-[11px] text-gray-400">{log.email}</p>
+                          </div>
+                        </div>
+                      </td>
+
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={4} className="py-12 text-center text-gray-400 text-sm font-medium">
+                      No audit logs found matching your criteria.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
+
+      {/* Pagination Controls */}
+      {!isLoading && filteredLogs.length > 0 && (
+        <div className="flex items-center justify-between pt-4 pb-2 border-t border-gray-200 mt-auto bg-white px-4 sm:px-6 rounded-2xl shadow-sm border border-gray-100">
+          <p className="text-xs text-gray-500 font-medium">
+            Showing <span className="font-bold text-gray-700">{startIndex + 1}</span> to <span className="font-bold text-gray-700">{Math.min(startIndex + itemsPerPage, filteredLogs.length)}</span> of <span className="font-bold text-gray-700">{filteredLogs.length}</span> entries
+          </p>
+          <div className="flex items-center space-x-2">
+            <button
+              onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
+              disabled={currentPage === 1}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                currentPage === 1 
+                  ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed' 
+                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
+              }`}
+            >
+              Previous
+            </button>
+            <span className="text-xs font-bold text-gray-700 px-2">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
+              disabled={currentPage === totalPages}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                currentPage === totalPages 
+                  ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed' 
+                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
+              }`}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
 
     </main>
   );

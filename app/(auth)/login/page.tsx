@@ -78,7 +78,7 @@ export default function LoginPage() {
               />
               <span className="text-sm text-gray-700">Keep me logged in</span>
             </label>
-            <a href="#" className="text-sm text-gray-600 hover:text-black underline">
+            <a href="/forgot-password" className="text-sm text-gray-600 hover:text-black underline">
               Forgot password?
             </a>
           </div>

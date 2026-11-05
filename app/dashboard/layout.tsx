@@ -26,6 +26,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   
   const [userRole, setUserRole] = useState<string>('Staff');
   const [userName, setUserName] = useState<string>('Staff');
+  const [userProfile, setUserProfile] = useState<string | null>(null);
   
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
@@ -44,9 +45,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         const layoutData = await fetchLayoutUserDataAction();
 
         if (layoutData.success && layoutData.userData) {
-          const { AccID, username, role } = layoutData.userData;
+          const { AccID, username, role, profile } = layoutData.userData;
           setUserRole(role || 'Staff');
           setUserName(username || 'Staff');
+          setUserProfile(profile || null);
 
           const { count, error: notifError } = await supabaseClient
             .from('Notification')
@@ -58,7 +60,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             setUnreadCount(count);
           }
 
-          // Fetch enough notifications to allow scrolling (20 items)
           const { data: notifList, error: listError } = await supabaseClient
             .from('Notification')
             .select('*')
@@ -212,12 +213,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
           <div className="flex items-center justify-between pt-4 border-t border-green-600">
             <Link href="/dashboard/profile" className="flex items-center space-x-3 hover:opacity-80 transition-opacity truncate">
-              <div className="w-9 h-9 rounded-full bg-white text-[#1da055] font-bold flex items-center justify-center shrink-0 text-xs">
-                {userName.substring(0, 2).toUpperCase()}
+              {/* Sidebar Profile Image or Initials */}
+              <div className="w-9 h-9 rounded-full bg-white text-[#1da055] font-bold flex items-center justify-center shrink-0 text-xs overflow-hidden shadow-inner">
+                {userProfile ? (
+                  <img src={userProfile} alt="Profile" className="w-full h-full object-cover" />
+                ) : (
+                  userName.substring(0, 2).toUpperCase()
+                )}
               </div>
               <div className="truncate">
                 <p className="text-xs font-bold leading-tight truncate">{userName}</p>
-                <p className="text-[10px] text-green-100 truncate">{userRole}</p>
+                <p className="text-[10px] text-green-100 truncate capitalize">{userRole}</p>
               </div>
             </Link>
 
@@ -237,7 +243,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         <div className="flex-1 ml-0 md:ml-64 flex flex-col min-h-screen w-full overflow-x-hidden">
           
-          <header className="h-[68px] bg-white border-b border-gray-200 flex items-center justify-between px-4 sm:px-8 sticky top-0 z-30">
+          <header className="h-17 bg-white border-b border-gray-200 flex items-center justify-between px-4 sm:px-8 sticky top-0 z-30">
             <div className="flex items-center space-x-2 text-xs sm:text-sm text-gray-700 font-bold truncate">
               <button 
                 onClick={() => setIsMobileMenuOpen(true)}
@@ -253,9 +259,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div className="flex items-center space-x-3">
-              <span className="text-xs font-semibold text-gray-600 hidden xs:inline bg-gray-100 px-3 py-1.5 rounded-xl border border-gray-200/60 shadow-inner">{currentDate}</span>
-              
-              <div className="relative flex items-center" ref={notificationRef}>
+              <div className="relative flex items-center space-x-3" ref={notificationRef}>
+                {/* Current Date Displayed Beside Notification Bell */}
+                <span className="text-xs font-semibold text-gray-600 bg-gray-100 px-3 py-1.5 rounded-xl border border-gray-200/60 shadow-inner">
+                  {currentDate}
+                </span>
+
                 <button 
                   type="button" 
                   onClick={() => setShowNotifications(prev => !prev)} 
@@ -288,8 +297,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                       </button>
                     </div>
 
-                    {/* REDUCED MAX-HEIGHT: max-h-[165px] perfectly fits 2 notification items (approx 75px each + gaps) */}
-                    <div className="space-y-3 max-h-[165px] overflow-y-auto mb-3 pr-2 overscroll-contain scroll-smooth">
+                    <div className="space-y-3 max-h-41.25 overflow-y-auto mb-3 pr-2 overscroll-contain scroll-smooth">
                       {recentNotifications.length > 0 ? (
                         recentNotifications.map(notif => {
                           const dateObj = new Date(notif.created_at);

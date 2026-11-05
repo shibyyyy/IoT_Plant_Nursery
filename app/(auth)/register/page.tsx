@@ -1,12 +1,32 @@
 // app/(auth)/register/page.tsx
 'use client';
 
-import React, { useActionState } from 'react';
+import React, { useActionState, useState } from 'react';
 import Link from 'next/link';
 import { registerAction } from '../actions';
 
 export default function RegisterPage() {
   const [state, formAction, isPending] = useActionState(registerAction, null);
+  const [password, setPassword] = useState('');
+
+  // Password Strength Evaluator
+  const getPasswordStrength = (pass: string) => {
+    if (!pass) return { label: '', color: 'bg-gray-200', width: 'w-0' };
+    
+    let score = 0;
+    if (pass.length >= 8) score += 1;
+    if (/[a-z]/.test(pass) && /[A-Z]/.test(pass)) score += 1;
+    if (/\d/.test(pass)) score += 1;
+    if (/[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(pass)) score += 1;
+
+    if (score <= 1) return { label: 'Password Strength: Weak', color: 'bg-red-500', width: 'w-1/3' };
+    if (score === 2 || score === 3) return { label: 'Password Strength: Moderate', color: 'bg-amber-500', width: 'w-2/3' };
+    if (score >= 4) return { label: 'Password Strength: Strong', color: 'bg-emerald-500', width: 'w-full' };
+    
+    return { label: '', color: 'bg-gray-200', width: 'w-0' };
+  };
+
+  const strength = getPasswordStrength(password);
 
   return (
     <div className="max-w-md w-full">
@@ -42,11 +62,13 @@ export default function RegisterPage() {
 
           {/* Username Input */}
           <div className="space-y-1.5">
-            <label className="text-sm font-medium text-gray-700 block">Username</label>
+            <label className="text-sm font-medium text-gray-700 block">Username <span className="text-xs text-gray-400 font-normal ml-1">(8-12 chars)</span></label>
             <input 
               type="text" 
               name="username"
               required
+              minLength={8}
+              maxLength={12}
               placeholder="Enter your username"
               className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
@@ -65,15 +87,33 @@ export default function RegisterPage() {
           </div>
 
           {/* Password Input */}
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 relative">
             <label className="text-sm font-medium text-gray-700 block">Password</label>
             <input 
               type="password" 
               name="password"
               required
+              minLength={8}
+              maxLength={64}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
               placeholder="Create a password"
               className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all text-sm"
             />
+            
+            {/* Dynamic Password Strength Indicator */}
+            {password && (
+              <div className="pt-2">
+                <div className="flex justify-between items-center mb-1 text-[10px] font-bold tracking-wide uppercase">
+                  <span className={`${strength.label === 'Password Strength: Weak' ? 'text-red-600' : strength.label === 'Password Strength: Moderate' ? 'text-amber-600' : 'text-emerald-600'}`}>
+                    {strength.label}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full bg-gray-100 rounded-full overflow-hidden flex">
+                  <div className={`h-full ${strength.width} ${strength.color} transition-all duration-300 ease-out`}></div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Confirm Password Input */}
