@@ -95,6 +95,9 @@ export default function UserRolesPage() {
     }
   };
 
+  // Compute pending count dynamically from users state
+  const pendingCount = users.filter(u => (u.status || '').toLowerCase() === 'pending').length;
+
   // Pagination slice calculations
   const totalPages = Math.ceil(users.length / itemsPerPage) || 1;
   const startIndex = (currentPage - 1) * itemsPerPage;
@@ -116,19 +119,19 @@ export default function UserRolesPage() {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">{metrics.totalAccounts}</span>
-            <span className="text-xs text-gray-400 font-medium mt-1">Total accounts</span>
+            <span className="text-xs text-gray-400 font-medium mt-1">Total account/s</span>
           </div>
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">{metrics.onlineCount}</span>
             <span className="text-xs text-gray-400 font-medium mt-1">Active now</span>
           </div>
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
-            <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">{metrics.adminCount}</span>
-            <span className="text-xs text-gray-400 font-medium mt-1">Admins</span>
+            <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">{pendingCount}</span>
+            <span className="text-xs text-gray-400 font-medium mt-1">Pending account/s</span>
           </div>
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">{metrics.deactivatedCount}</span>
-            <span className="text-xs text-gray-400 font-medium mt-1">Deactivated / Rejected</span>
+            <span className="text-xs text-gray-400 font-medium mt-1">Deactivated / Rejected account/s</span>
           </div>
         </div>
 

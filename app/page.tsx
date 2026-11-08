@@ -4,12 +4,7 @@
 import React, { useState } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
-import { createClient } from '@supabase/supabase-js';
-import bcrypt from 'bcryptjs';
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseKey);
+import { createDefaultAdminAction, createDefaultStaffAction } from './actions';
 
 export default function LandingPage() {
   const [loading, setLoading] = useState(false);
@@ -18,104 +13,26 @@ export default function LandingPage() {
   const [staffLoading, setStaffLoading] = useState(false);
   const [staffMessage, setStaffMessage] = useState('');
 
-  // Function to create the hashed admin account in UserAcc
   const handleCreateAdmin = async () => {
     setLoading(true);
     setMessage('');
-
-    try {
-      const salt = bcrypt.genSaltSync(10);
-      const hashedPassword = bcrypt.hashSync('admin123', salt);
-
-      const { data: existingUser } = await supabase
-        .from('UserAcc')
-        .select('*')
-        .eq('username', 'admin')
-        .single();
-
-      if (existingUser) {
-        setMessage('Admin account already exists in UserAcc!');
-        setLoading(false);
-        return;
-      }
-
-      const { error } = await supabase
-        .from('UserAcc')
-        .insert([
-          {
-            username: 'admin',
-            email: 'admin@sproutly.com',
-            password: hashedPassword,
-            role: 'Administrator',
-            status: 'Active'
-          }
-        ]);
-
-      if (error) {
-        console.error('Supabase insert error:', error);
-        setMessage(`Error: ${error.message}`);
-      } else {
-        setMessage('Success! Admin account created (Username: admin | Password: admin123)');
-      }
-    } catch (err: any) {
-      console.error('Unexpected error:', err);
-      setMessage(`Unexpected error: ${err.message || err}`);
-    } finally {
-      setLoading(false);
-    }
+    const res = await createDefaultAdminAction();
+    setMessage(res.message);
+    setLoading(false);
   };
 
-  // Function to create the hashed sample staff account in UserAcc
   const handleCreateStaff = async () => {
     setStaffLoading(true);
     setStaffMessage('');
-
-    try {
-      const salt = bcrypt.genSaltSync(10);
-      const hashedPassword = bcrypt.hashSync('staff123', salt);
-
-      const { data: existingUser } = await supabase
-        .from('UserAcc')
-        .select('*')
-        .eq('username', 'staff')
-        .single();
-
-      if (existingUser) {
-        setStaffMessage('Staff account already exists in UserAcc!');
-        setStaffLoading(false);
-        return;
-      }
-
-      const { error } = await supabase
-        .from('UserAcc')
-        .insert([
-          {
-            username: 'staff',
-            email: 'staff@sproutly.com',
-            password: hashedPassword,
-            role: 'Staff', // Non-admin role restricting access to audit logs and user roles
-            status: 'Active'
-          }
-        ]);
-
-      if (error) {
-        console.error('Supabase insert error:', error);
-        setStaffMessage(`Error: ${error.message}`);
-      } else {
-        setStaffMessage('Success! Staff account created (Username: staff | Password: staff123)');
-      }
-    } catch (err: any) {
-      console.error('Unexpected error:', err);
-      setStaffMessage(`Unexpected error: ${err.message || err}`);
-    } finally {
-      setStaffLoading(false);
-    }
+    const res = await createDefaultStaffAction();
+    setStaffMessage(res.message);
+    setStaffLoading(false);
   };
 
   return (
     <div className="bg-white text-black font-sans w-full selection:bg-green-200">
       
-      {/* Navigation Bar - Fixed 72px height */}
+      {/* Navigation Bar */}
       <nav className="fixed top-0 w-full h-18 bg-[#1da055] text-white flex items-center justify-between px-6 z-50">
         <div className="flex items-center">
           <Image 
@@ -161,7 +78,7 @@ export default function LandingPage() {
                   </Link>
                 </div>
                 
-                {/* Account Creator Trigger Buttons 
+                {/* Optional Account Creator Trigger Buttons
                 <div className="pt-2 flex flex-col gap-2">
                   <div>
                     <button 
