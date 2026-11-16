@@ -4,12 +4,26 @@
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
+import nodemailer from 'nodemailer';
 
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   return createClient(supabaseUrl, supabaseKey);
 };
+
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST,
+  port: Number(process.env.SMTP_PORT) || 587,
+  secure: false,
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+  },
+});
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
 
 export async function fetchProfileDataAction() {
   try {
@@ -32,7 +46,7 @@ export async function fetchProfileDataAction() {
     }
 
     return { data };
-  } catch (err) {
+  } catch {
     return { error: 'An unexpected error occurred.' };
   }
 }
@@ -41,19 +55,21 @@ export async function checkUsernameExistsAction(username: string) {
   try {
     const cookieStore = await cookies();
     const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
-    const supabase = getSupabase();
+    const trimmed = username.trim();
 
+    if (!trimmed || trimmed === currentSessionUsername) {
+      return { exists: false };
+    }
+
+    const supabase = getSupabase();
     const { data } = await supabase
       .from('UserAcc')
       .select('username')
-      .eq('username', username)
+      .eq('username', trimmed)
       .maybeSingle();
 
-    if (data && username !== currentSessionUsername) {
-      return { exists: true };
-    }
-    return { exists: false };
-  } catch (err) {
+    return { exists: !!data };
+  } catch {
     return { exists: false };
   }
 }
@@ -62,24 +78,30 @@ export async function checkEmailExistsAction(email: string) {
   try {
     const cookieStore = await cookies();
     const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
-    const supabase = getSupabase();
+    const trimmed = email.trim();
 
+    if (!trimmed) {
+      return { exists: false };
+    }
+
+    const supabase = getSupabase();
     const { data } = await supabase
       .from('UserAcc')
       .select('username, email')
-      .eq('email', email)
+      .ilike('email', trimmed)
       .maybeSingle();
 
     if (data && data.username !== currentSessionUsername) {
       return { exists: true };
     }
     return { exists: false };
-  } catch (err) {
+  } catch {
     return { exists: false };
   }
 }
 
-export async function updateProfileDataAction(newUsername: string, newEmail: string) {
+// Dedicated action when ONLY the username is changed
+export async function updateUsernameAction(newUsername: string) {
   try {
     const cookieStore = await cookies();
     const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
@@ -88,19 +110,18 @@ export async function updateProfileDataAction(newUsername: string, newEmail: str
       return { error: 'Not authenticated' };
     }
 
-    // 1. Validate Username Length (8-12 characters)
-    if (newUsername.length < 8 || newUsername.length > 12) {
+    const trimmedUsername = newUsername.trim();
+
+    if (trimmedUsername.length < 8 || trimmedUsername.length > 12) {
       return { error: 'Username must be between 8 and 12 characters.' };
     }
 
-    // 2. Validate Strict Email Format with 2-3 letter extension ([a-zA-Z]{2,3})
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
-    if (!emailRegex.test(newEmail)) {
-      return { error: 'Email must be a valid format with a 2-3 letter extension (e.g., .com, .ph, .org).' };
+    if (trimmedUsername === currentSessionUsername) {
+      return { success: true };
     }
 
     const supabase = getSupabase();
-    
+
     const { data: currentUser } = await supabase
       .from('UserAcc')
       .select('AccID, username')
@@ -109,50 +130,287 @@ export async function updateProfileDataAction(newUsername: string, newEmail: str
 
     if (!currentUser) return { error: 'User not found.' };
 
-    if (newUsername !== currentSessionUsername) {
-      const { data: existingUser } = await supabase
-        .from('UserAcc')
-        .select('username')
-        .eq('username', newUsername)
-        .maybeSingle();
+    const { data: existingUser } = await supabase
+      .from('UserAcc')
+      .select('username')
+      .eq('username', trimmedUsername)
+      .maybeSingle();
 
-      if (existingUser) {
-        return { error: 'Username is already taken.' };
-      }
+    if (existingUser) {
+      return { error: 'Username is already taken.' };
     }
 
     const { error } = await supabase
       .from('UserAcc')
-      .update({ username: newUsername, email: newEmail })
-      .eq('username', currentSessionUsername);
+      .update({ username: trimmedUsername })
+      .eq('AccID', currentUser.AccID);
 
     if (error) {
-      return { error: 'Failed to update profile in database.' };
+      return { error: 'Failed to update username in database.' };
     }
 
     const nowIso = new Date().toISOString();
 
     await supabase.from('Audit').insert([
       {
-        desc: `User '${currentSessionUsername}' updated their personal information (Username: ${newUsername}, Email: ${newEmail})`,
+        desc: `User '${currentSessionUsername}' changed their username to '${trimmedUsername}'`,
         AccID: currentUser.AccID,
         created_at: nowIso,
-      }
+      },
     ]);
 
     await supabase.from('Notification').insert([
       {
-        desc: 'Profile updated successfully',
+        desc: 'Username updated successfully',
         AccID: currentUser.AccID,
         created_at: nowIso,
         isRead: false,
-      }
+      },
     ]);
 
-    if (newUsername !== currentSessionUsername) {
+    cookieStore.set({
+      name: 'sproutly_session',
+      value: trimmedUsername,
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: 60 * 60 * 24,
+    });
+
+    return { success: true };
+  } catch {
+    return { error: 'An unexpected error occurred.' };
+  }
+}
+
+// Step 1 for Email Change (supports email-only or simultaneous username + email change)
+export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: string) {
+  try {
+    const cookieStore = await cookies();
+    const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (!currentSessionUsername) {
+      return { error: 'Not authenticated' };
+    }
+
+    const trimmedNewEmail = newEmail.trim();
+    const trimmedUsername = newUsername?.trim();
+
+    if (!EMAIL_REGEX.test(trimmedNewEmail)) {
+      return { error: 'Email must be a valid format with a 2-3 letter extension (e.g., .com, .ph, .org).' };
+    }
+
+    if (trimmedUsername && (trimmedUsername.length < 8 || trimmedUsername.length > 12)) {
+      return { error: 'Username must be between 8 and 12 characters.' };
+    }
+
+    const supabase = getSupabase();
+    const { data: currentUser, error: userError } = await supabase
+      .from('UserAcc')
+      .select('AccID, username, email')
+      .eq('username', currentSessionUsername)
+      .single();
+
+    if (userError || !currentUser) {
+      return { error: 'User account not found.' };
+    }
+
+    if (!currentUser.email) {
+      return { error: 'No current email address is associated with your account.' };
+    }
+
+    if (currentUser.email.trim().toLowerCase() === trimmedNewEmail.toLowerCase()) {
+      return { error: 'The new email is the same as your current email.' };
+    }
+
+    // Validate new username uniqueness if it is also being changed
+    if (trimmedUsername && trimmedUsername !== currentSessionUsername) {
+      const { data: existingUsername } = await supabase
+        .from('UserAcc')
+        .select('username')
+        .eq('username', trimmedUsername)
+        .maybeSingle();
+
+      if (existingUsername) {
+        return { error: 'Username is already taken.' };
+      }
+    }
+
+    // Validate new email uniqueness
+    const { data: existingEmail } = await supabase
+      .from('UserAcc')
+      .select('email')
+      .ilike('email', trimmedNewEmail)
+      .maybeSingle();
+
+    if (existingEmail) {
+      return { error: 'This email address is already registered to another account.' };
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const hashedCode = crypto.createHash('sha256').update(code).digest('hex');
+    const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+    const { error: updateError } = await supabase
+      .from('UserAcc')
+      .update({
+        reset_token: hashedCode,
+        reset_token_expiry: expiry,
+      })
+      .eq('AccID', currentUser.AccID);
+
+    if (updateError) {
+      return { error: 'Failed to generate verification code.' };
+    }
+
+    await transporter.sendMail({
+      from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
+      to: currentUser.email,
+      subject: 'Verify Your Sproutly Email Change',
+      html: `
+        <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+          <h2 style="color: #1da055;">Email Change Verification</h2>
+          <p>We received a request to change your Sproutly account email address to <strong>${trimmedNewEmail}</strong>.</p>
+          <p>Enter the verification code below to approve this change:</p>
+          <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
+            <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+          </div>
+          <p style="color: #666; font-size: 13px;">This code will expire in 10 minutes. If you did not request this change, please ignore this email and secure your account.</p>
+        </div>
+      `,
+    });
+
+    return { success: true };
+  } catch (err) {
+    console.error('Error sending email change verification code:', err);
+    return { error: 'Failed to send verification code to your current email.' };
+  }
+}
+
+// Step 2 for Email Change: Verify OTP and commit email (plus username if also changed)
+export async function verifyEmailChangeAction(
+  verificationCode: string,
+  newEmail: string,
+  newUsername?: string
+) {
+  try {
+    const cookieStore = await cookies();
+    const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (!currentSessionUsername) {
+      return { error: 'Not authenticated' };
+    }
+
+    const trimmedCode = verificationCode?.trim();
+    const trimmedNewEmail = newEmail.trim();
+    const trimmedUsername = newUsername?.trim();
+
+    if (!trimmedCode || trimmedCode.length !== 6) {
+      return { error: 'Please enter the 6-digit verification code.' };
+    }
+
+    if (!EMAIL_REGEX.test(trimmedNewEmail)) {
+      return { error: 'Email must be a valid format with a 2-3 letter extension (e.g., .com, .ph, .org).' };
+    }
+
+    if (trimmedUsername && (trimmedUsername.length < 8 || trimmedUsername.length > 12)) {
+      return { error: 'Username must be between 8 and 12 characters.' };
+    }
+
+    const supabase = getSupabase();
+    const { data: currentUser, error: userError } = await supabase
+      .from('UserAcc')
+      .select('AccID, username, email, reset_token, reset_token_expiry')
+      .eq('username', currentSessionUsername)
+      .single();
+
+    if (userError || !currentUser) {
+      return { error: 'User account not found.' };
+    }
+
+    if (
+      !currentUser.reset_token ||
+      !currentUser.reset_token_expiry ||
+      new Date(currentUser.reset_token_expiry).getTime() < Date.now()
+    ) {
+      return { error: 'Verification code has expired. Please request a new one.' };
+    }
+
+    const hashedInput = crypto.createHash('sha256').update(trimmedCode).digest('hex');
+    if (hashedInput !== currentUser.reset_token) {
+      return { error: 'Invalid verification code. Please check your current email and try again.' };
+    }
+
+    const isUsernameChanged = Boolean(trimmedUsername && trimmedUsername !== currentSessionUsername);
+
+    if (isUsernameChanged && trimmedUsername) {
+      const { data: existingUsername } = await supabase
+        .from('UserAcc')
+        .select('username')
+        .eq('username', trimmedUsername)
+        .maybeSingle();
+
+      if (existingUsername) {
+        return { error: 'Username is already taken.' };
+      }
+    }
+
+    const { data: existingEmail } = await supabase
+      .from('UserAcc')
+      .select('email')
+      .ilike('email', trimmedNewEmail)
+      .maybeSingle();
+
+    if (existingEmail && existingEmail.email.toLowerCase() !== currentUser.email.toLowerCase()) {
+      return { error: 'This email address is already registered to another account.' };
+    }
+
+    const updatePayload: Record<string, any> = {
+      email: trimmedNewEmail,
+      reset_token: null,
+      reset_token_expiry: null,
+    };
+
+    if (isUsernameChanged && trimmedUsername) {
+      updatePayload.username = trimmedUsername;
+    }
+
+    const { error: updateError } = await supabase
+      .from('UserAcc')
+      .update(updatePayload)
+      .eq('AccID', currentUser.AccID);
+
+    if (updateError) {
+      return { error: 'Failed to update profile in database.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const auditDesc =
+      isUsernameChanged && trimmedUsername
+        ? `User '${currentSessionUsername}' updated their username to '${trimmedUsername}' and verified email change to '${trimmedNewEmail}'`
+        : `User '${currentSessionUsername}' verified and updated their email to '${trimmedNewEmail}'`;
+
+    await supabase.from('Audit').insert([
+      {
+        desc: auditDesc,
+        AccID: currentUser.AccID,
+        created_at: nowIso,
+      },
+    ]);
+
+    await supabase.from('Notification').insert([
+      {
+        desc: isUsernameChanged ? 'Email and username updated successfully' : 'Email updated successfully',
+        AccID: currentUser.AccID,
+        created_at: nowIso,
+        isRead: false,
+      },
+    ]);
+
+    if (isUsernameChanged && trimmedUsername) {
       cookieStore.set({
         name: 'sproutly_session',
-        value: newUsername,
+        value: trimmedUsername,
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         path: '/',
@@ -161,8 +419,8 @@ export async function updateProfileDataAction(newUsername: string, newEmail: str
     }
 
     return { success: true };
-  } catch (err) {
-    return { error: 'An unexpected error occurred.' };
+  } catch {
+    return { error: 'An unexpected error occurred while verifying your email change.' };
   }
 }
 
@@ -196,20 +454,20 @@ export async function updateAvatarAction(profileUrl: string) {
         desc: `User '${sessionUsername}' updated their profile picture`,
         AccID: currentUser.AccID,
         created_at: nowIso,
-      }
+      },
     ]);
 
     await supabase.from('Notification').insert([
       {
-        desc: 'Profile updated successfully',
+        desc: 'Profile picture updated successfully',
         AccID: currentUser.AccID,
         created_at: nowIso,
         isRead: false,
-      }
+      },
     ]);
 
     return { success: true };
-  } catch (err) {
+  } catch {
     return { error: 'An unexpected error occurred.' };
   }
 }
@@ -244,25 +502,133 @@ export async function removeAvatarAction() {
         desc: `User '${sessionUsername}' removed their profile picture`,
         AccID: currentUser.AccID,
         created_at: nowIso,
-      }
+      },
     ]);
 
     await supabase.from('Notification').insert([
       {
-        desc: 'Profile updated successfully',
+        desc: 'Profile picture removed',
         AccID: currentUser.AccID,
         created_at: nowIso,
         isRead: false,
-      }
+      },
     ]);
 
     return { success: true };
-  } catch (err) {
+  } catch {
     return { error: 'An unexpected error occurred.' };
   }
 }
 
-export async function changePasswordAction(currentPass: string, newPass: string) {
+export async function sendPasswordVerificationCodeAction(inputEmail: string) {
+  try {
+    const cookieStore = await cookies();
+    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (!sessionUsername) {
+      return { error: 'Not authenticated' };
+    }
+
+    const trimmedEmail = inputEmail?.trim().toLowerCase();
+    if (!trimmedEmail) {
+      return { error: 'Please enter your email address.' };
+    }
+
+    const supabase = getSupabase();
+    const { data: user, error } = await supabase
+      .from('UserAcc')
+      .select('AccID, email')
+      .eq('username', sessionUsername)
+      .single();
+
+    if (error || !user) {
+      return { error: 'User account not found.' };
+    }
+
+    if ((user.email || '').trim().toLowerCase() !== trimmedEmail) {
+      return { error: 'The email entered does not match your logged-in account.' };
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const hashedCode = crypto.createHash('sha256').update(code).digest('hex');
+    const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+    const { error: updateError } = await supabase
+      .from('UserAcc')
+      .update({
+        reset_token: hashedCode,
+        reset_token_expiry: expiry,
+      })
+      .eq('AccID', user.AccID);
+
+    if (updateError) {
+      return { error: 'Failed to generate verification code.' };
+    }
+
+    await transporter.sendMail({
+      from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
+      to: user.email,
+      subject: 'Your Sproutly Password Change Verification Code',
+      html: `
+        <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+          <h2 style="color: #1da055;">Password Change Verification</h2>
+          <p>Use the verification code below to confirm your identity and change your Sproutly password:</p>
+          <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
+            <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+          </div>
+          <p style="color: #666; font-size: 13px;">This code will expire in 10 minutes. If you did not initiate this request, you can ignore this email.</p>
+        </div>
+      `,
+    });
+
+    return { success: true };
+  } catch (err) {
+    console.error('Error sending verification code:', err);
+    return { error: 'Failed to send verification email. Please try again.' };
+  }
+}
+
+export async function verifyPasswordCodeAction(code: string) {
+  try {
+    const cookieStore = await cookies();
+    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (!sessionUsername) {
+      return { error: 'Not authenticated' };
+    }
+
+    const trimmedCode = code?.trim();
+    if (!trimmedCode || trimmedCode.length !== 6) {
+      return { error: 'Please enter the 6-digit verification code.' };
+    }
+
+    const supabase = getSupabase();
+    const { data: user, error } = await supabase
+      .from('UserAcc')
+      .select('reset_token, reset_token_expiry')
+      .eq('username', sessionUsername)
+      .single();
+
+    if (error || !user || !user.reset_token || !user.reset_token_expiry) {
+      return { error: 'No active verification code found. Please request a new one.' };
+    }
+
+    if (new Date(user.reset_token_expiry).getTime() < Date.now()) {
+      return { error: 'Verification code has expired. Please request a new one.' };
+    }
+
+    const hashedInput = crypto.createHash('sha256').update(trimmedCode).digest('hex');
+    if (hashedInput !== user.reset_token) {
+      return { error: 'Invalid verification code. Please check your email and try again.' };
+    }
+
+    return { success: true };
+  } catch {
+    return { error: 'An unexpected error occurred while verifying the code.' };
+  }
+}
+
+export async function changePasswordAction(verificationCode: string, newPass: string) {
   try {
     const cookieStore = await cookies();
     const sessionUsername = cookieStore.get('sproutly_session')?.value;
@@ -279,7 +645,7 @@ export async function changePasswordAction(currentPass: string, newPass: string)
     const supabase = getSupabase();
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('AccID, password')
+      .select('AccID, password, reset_token, reset_token_expiry')
       .eq('username', sessionUsername)
       .single();
 
@@ -287,9 +653,17 @@ export async function changePasswordAction(currentPass: string, newPass: string)
       return { error: 'User account not found.' };
     }
 
-    const isMatch = await bcrypt.compare(currentPass, user.password);
-    if (!isMatch) {
-      return { error: 'Incorrect current password.' };
+    if (
+      !user.reset_token ||
+      !user.reset_token_expiry ||
+      new Date(user.reset_token_expiry).getTime() < Date.now()
+    ) {
+      return { error: 'Verification session expired. Please request a new code.' };
+    }
+
+    const hashedInput = crypto.createHash('sha256').update((verificationCode || '').trim()).digest('hex');
+    if (hashedInput !== user.reset_token) {
+      return { error: 'Invalid verification code.' };
     }
 
     const isSameAsOld = await bcrypt.compare(newPass, user.password);
@@ -301,7 +675,11 @@ export async function changePasswordAction(currentPass: string, newPass: string)
 
     const { error: updateError } = await supabase
       .from('UserAcc')
-      .update({ password: hashedPassword })
+      .update({
+        password: hashedPassword,
+        reset_token: null,
+        reset_token_expiry: null,
+      })
       .eq('username', sessionUsername);
 
     if (updateError) {
@@ -315,7 +693,7 @@ export async function changePasswordAction(currentPass: string, newPass: string)
         desc: `User '${sessionUsername}' changed their account password`,
         AccID: user.AccID,
         created_at: nowIso,
-      }
+      },
     ]);
 
     await supabase.from('Notification').insert([
@@ -324,11 +702,11 @@ export async function changePasswordAction(currentPass: string, newPass: string)
         AccID: user.AccID,
         created_at: nowIso,
         isRead: false,
-      }
+      },
     ]);
 
     return { success: true };
-  } catch (err) {
+  } catch {
     return { error: 'An unexpected error occurred.' };
   }
 }

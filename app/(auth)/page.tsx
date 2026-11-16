@@ -3,7 +3,7 @@
 
 import React, { useActionState } from 'react';
 import Link from 'next/link';
-import { loginAction } from '../actions';
+import { loginAction } from './actions';
 
 export default function LoginPage() {
   const [state, formAction, isPending] = useActionState(loginAction, null);
@@ -83,14 +83,6 @@ export default function LoginPage() {
             </a>
           </div>
 
-          <div className="pt-4 border-t border-gray-100 text-center">
-            <p className="text-sm text-gray-600">
-              Don't have an account yet?{' '}
-              <Link href="/register" className="text-[#1da055] font-semibold hover:underline">
-                Register
-              </Link>
-            </p>
-          </div>
 
         </div>
       </form>

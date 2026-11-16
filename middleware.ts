@@ -8,7 +8,7 @@ export function middleware(request: NextRequest) {
 
   // If trying to access any route under /dashboard without a session cookie, redirect to /login
   if (pathname.startsWith('/dashboard') && !sessionCookie) {
-    return NextResponse.redirect(new URL('/login', request.url));
+    return NextResponse.redirect(new URL('/', request.url));
   }
 
   return NextResponse.next();

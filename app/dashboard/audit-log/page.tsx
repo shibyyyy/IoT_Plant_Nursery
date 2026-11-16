@@ -122,7 +122,7 @@ export default function AuditLogPage() {
 
         <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[600px]">
+            <table className="w-full text-left border-collapse min-w-150">
               <thead>
                 <tr className="border-b border-gray-100 text-[11px] font-bold text-gray-400 uppercase tracking-wider bg-gray-50/50">
                   <th className="py-3.5 px-6">Date & Time</th>
@@ -198,7 +198,7 @@ export default function AuditLogPage() {
 
       {/* Pagination Controls */}
       {!isLoading && filteredLogs.length > 0 && (
-        <div className="flex items-center justify-between pt-4 pb-2 border-t border-gray-200 mt-auto bg-white px-4 sm:px-6 rounded-2xl shadow-sm border border-gray-100">
+        <div className="flex items-center justify-between pt-4 pb-2 border-t border-gray-200 mt-auto bg-white px-4 sm:px-6 rounded-2xl shadow-sm border">
           <p className="text-xs text-gray-500 font-medium">
             Showing <span className="font-bold text-gray-700">{startIndex + 1}</span> to <span className="font-bold text-gray-700">{Math.min(startIndex + itemsPerPage, filteredLogs.length)}</span> of <span className="font-bold text-gray-700">{filteredLogs.length}</span> entries
           </p>

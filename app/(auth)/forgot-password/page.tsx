@@ -67,7 +67,7 @@ export default function ForgotPasswordPage() {
           </button>
 
           <div className="pt-4 border-t border-gray-100 text-center">
-            <Link href="/login" className="text-sm text-gray-600 hover:text-black font-medium transition-colors flex items-center justify-center gap-1.5">
+            <Link href="/" className="text-sm text-gray-600 hover:text-black font-medium transition-colors flex items-center justify-center gap-1.5">
               <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
               </svg>

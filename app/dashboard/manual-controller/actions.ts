@@ -7,7 +7,10 @@ import { revalidatePath } from 'next/cache';
 
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    '';
   return createClient(supabaseUrl, supabaseKey);
 };
 
@@ -57,18 +60,23 @@ export async function getGlobalManualStateAction() {
           .update({ is_global_manual: false, manual_updated_at: null })
           .eq('AccID', data.AccID);
 
-        const timeoutDesc = 'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
+        const timeoutDesc =
+          'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
         const nowIso = new Date().toISOString();
 
-        await supabase.from('CareAct').insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
-        await supabase.from('Audit').insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
+        await supabase
+          .from('CareAct')
+          .insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
+        await supabase
+          .from('Audit')
+          .insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
 
         return {
           success: true,
           isManualActive: false,
           holderAccID: null,
           holderUsername: null,
-          currentAccID
+          currentAccID,
         };
       }
     }
@@ -78,11 +86,17 @@ export async function getGlobalManualStateAction() {
       isManualActive: !!data,
       holderAccID: data ? data.AccID : null,
       holderUsername: data ? data.username : null,
-      currentAccID
+      currentAccID,
     };
   } catch (err: any) {
     console.error('Error fetching global manual state:', err);
-    return { success: false, isManualActive: false, holderAccID: null, holderUsername: null, currentAccID: null };
+    return {
+      success: false,
+      isManualActive: false,
+      holderAccID: null,
+      holderUsername: null,
+      currentAccID: null,
+    };
   }
 }
 
@@ -102,11 +116,12 @@ export async function handleModeToggleAction(isManual: boolean) {
         .maybeSingle();
 
       if (existingHolder && existingHolder.AccID !== accID) {
-        const elapsed = (new Date().getTime() - new Date(existingHolder.manual_updated_at || 0).getTime()) / 1000;
+        const elapsed =
+          (new Date().getTime() - new Date(existingHolder.manual_updated_at || 0).getTime()) / 1000;
         if (elapsed <= 10) {
-          return { 
-            success: false, 
-            error: `Manual override is currently active and locked by '${existingHolder.username}'.` 
+          return {
+            success: false,
+            error: `Manual override is currently active and locked by '${existingHolder.username}'.`,
           };
         }
       }
@@ -115,7 +130,6 @@ export async function handleModeToggleAction(isManual: boolean) {
         .from('UserAcc')
         .update({ is_global_manual: true, manual_updated_at: nowIso })
         .eq('AccID', accID);
-
     } else {
       await supabase
         .from('UserAcc')
@@ -123,8 +137,8 @@ export async function handleModeToggleAction(isManual: boolean) {
         .eq('AccID', accID);
     }
 
-    const description = isManual 
-      ? 'System switched to Manual control' 
+    const description = isManual
+      ? 'System switched to Manual control'
       : 'System switched to Automatic control (Equipment reset to OFF)';
 
     await supabase.from('CareAct').insert([{ desc: description, AccID: accID, created_at: nowIso }]);
@@ -165,17 +179,19 @@ export async function logCareActivityAction(description: string) {
 export async function fetchTelemetryAction(selectedTimeline: string, selectedParameter: string) {
   try {
     const supabase = getSupabase();
-    const now = new Date();
-    let timeAgo = new Date();
-    if (selectedTimeline === '1h') timeAgo.setHours(now.getHours() - 1);
-    if (selectedTimeline === '6h') timeAgo.setHours(now.getHours() - 6);
-    if (selectedTimeline === '24h') timeAgo.setHours(now.getHours() - 24);
-    if (selectedTimeline === '7d') timeAgo.setDate(now.getDate() - 7);
+    const nowMs = Date.now();
+
+    let offsetMs = 24 * 60 * 60 * 1000; // Default to 24h
+    if (selectedTimeline === '15m') offsetMs = 15 * 60 * 1000;
+    else if (selectedTimeline === '1h') offsetMs = 60 * 60 * 1000;
+    else if (selectedTimeline === '6h') offsetMs = 6 * 60 * 60 * 1000;
+
+    const timeAgoIso = new Date(nowMs - offsetMs).toISOString();
 
     const { data, error } = await supabase
       .from('EnvParam')
       .select('*')
-      .gte('created_at', timeAgo.toISOString())
+      .gte('created_at', timeAgoIso)
       .order('created_at', { ascending: false })
       .limit(50);
 
@@ -185,19 +201,37 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
 
     const envData = data.reverse();
 
-    const chartHistory = envData.map(record => {
+    const chartHistory = envData.map((record) => {
       const date = new Date(record.created_at);
       let val = 0;
+
       switch (selectedParameter) {
-        case 'Temperature': val = record.temperature || record.temp || record.Temp || 0; break;
-        case 'Soil Moisture': val = record.soil || record.soil_moisture || record.soilMoisture || 0; break;
-        case 'Rain Detection': val = record.rain || record.rain_detection || record.rainDetection || 0; break;
-        case 'Water Reservoir': val = record.water_lvl || record.water_level || record.water_reservoir || 0; break;
+        case 'Temperature':
+          val = record.temperature ?? record.temp ?? record.Temp ?? 0;
+          break;
+        case 'Soil Moisture':
+          val = record.soil ?? record.soil_moisture ?? record.soilMoisture ?? 0;
+          break;
+        case 'Rain Detection':
+          val = record.rain ?? record.rain_detection ?? record.rainDetection ?? 0;
+          break;
+        case 'Water Reservoir':
+          val = record.water_lvl ?? record.water_level ?? record.water_reservoir ?? 0;
+          break;
       }
+
       return {
-        time: selectedTimeline === '7d' 
-          ? `${date.getDate()}/${date.getMonth() + 1}` 
-          : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        time:
+          selectedTimeline === '15m'
+            ? date.toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              })
+            : date.toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
         value: val,
       };
     });

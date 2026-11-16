@@ -30,7 +30,7 @@ const transporter = nodemailer.createTransport({
 
 export async function loginAction(prevState: any, formData: FormData) {
   const username = (formData.get('username') as string)?.trim();
-  const password = formData.get('password') as string;
+  const password = (formData.get('password') as string);
 
   if (!username || !password) {
     return { error: 'Please fill in all fields.' };
@@ -94,52 +94,7 @@ export async function logoutAction() {
   }
 
   cookieStore.delete('sproutly_session');
-  redirect('/login');
-}
-
-export async function registerAction(prevState: any, formData: FormData) {
-  const username = (formData.get('username') as string)?.trim();
-  const email = (formData.get('email') as string)?.trim();
-  const password = formData.get('password') as string;
-  const confirmPassword = formData.get('confirmPassword') as string;
-
-  if (!username || !email || !password || !confirmPassword) return { error: 'Please fill in all fields.' };
-  if (username.length < 8 || username.length > 12) return { error: 'Username must be between 8 and 12 characters.' };
-
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
-  if (!emailRegex.test(email)) return { error: 'Please enter a valid email address (e.g., @gmail.com).' };
-
-  if (password !== confirmPassword) return { error: 'Passwords do not match.' };
-  if (password.length < 8 || password.length > 64) return { error: 'Password must be between 8 and 64 characters long.' };
-
-  const validPasswordRegex = /^[a-zA-Z0-9!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]*$/;
-  if (!validPasswordRegex.test(password)) return { error: 'Password contains invalid characters. Use only letters, numbers, and symbols.' };
-
-  try {
-    const { data: existingUser } = await supabase
-      .from('UserAcc')
-      .select('username, email')
-      .or(`username.ilike.${username},email.ilike.${email}`)
-      .maybeSingle();
-
-    if (existingUser) {
-      if (existingUser.username.toLowerCase() === username.toLowerCase()) return { error: 'Username is already taken.' };
-      return { error: 'Email is already registered.' };
-    }
-
-    const salt = bcrypt.genSaltSync(10);
-    const hashedPassword = bcrypt.hashSync(password, salt);
-
-    const { error: insertError } = await supabase.from('UserAcc').insert([{ username, email, password: hashedPassword }]);
-    if (insertError) return { error: `Database error: ${insertError.message}` };
-
-  } catch (err: any) {
-    if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
-    console.error('Unexpected registration error:', err);
-    return { error: 'An unexpected error occurred. Please try again.' };
-  }
-
-  redirect('/login?registered=true');
+  redirect('/');
 }
 
 export async function forgotPasswordAction(prevState: any, formData: FormData) {
@@ -255,5 +210,5 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
     return { error: 'An unexpected error occurred. Please try again.' };
   }
 
-  redirect('/login?reset=success');
+  redirect('/?reset=success');
 }
