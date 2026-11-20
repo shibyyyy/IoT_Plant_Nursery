@@ -68,3 +68,43 @@ export async function markNotificationAsReadAction(notifID: number) {
     return { error: 'An unexpected error occurred.' };
   }
 }
+
+export async function clearAllNotificationsAction() {
+  try {
+    const cookieStore = await cookies();
+    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (!sessionUsername) {
+      return { error: 'Not authenticated' };
+    }
+
+    const supabase = getSupabase();
+
+    // 1. Resolve AccID for the logged-in user session
+    const { data: userData, error: userError } = await supabase
+      .from('UserAcc')
+      .select('AccID')
+      .eq('username', sessionUsername)
+      .maybeSingle();
+
+    if (userError || !userData) {
+      return { error: 'User account not found' };
+    }
+
+    // 2. Delete all notifications belonging strictly to this user's AccID
+    const { error: deleteError } = await supabase
+      .from('Notification')
+      .delete()
+      .eq('AccID', userData.AccID);
+
+    if (deleteError) {
+      console.error('Error clearing notifications:', deleteError);
+      return { error: 'Failed to clear notifications.' };
+    }
+
+    return { success: true };
+  } catch (err) {
+    console.error('Unexpected error clearing notifications:', err);
+    return { error: 'An unexpected error occurred.' };
+  }
+}

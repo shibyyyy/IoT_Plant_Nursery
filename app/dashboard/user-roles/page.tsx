@@ -7,7 +7,6 @@ import {
   fetchUsersDataAction,
   updateUserRoleAction,
   updateUserStatusAction,
-  deleteUserAction,
   addUserAction,
 } from './actions';
 
@@ -34,9 +33,9 @@ export default function UserRolesPage() {
 
   const [metrics, setMetrics] = useState({
     totalAccounts: 0,
+    activeCount: 0,
     onlineCount: 0,
     adminCount: 0,
-    pendingCount: 0,
     deactivatedCount: 0,
   });
 
@@ -153,17 +152,6 @@ export default function UserRolesPage() {
     }
   };
 
-  const handleDeleteUser = async (accId: any) => {
-    if (confirm('Are you sure you want to permanently delete this rejected account?')) {
-      const res = await deleteUserAction(accId);
-      if (!res.error) {
-        loadData();
-      } else {
-        alert(`Failed to delete user: ${res.error}`);
-      }
-    }
-  };
-
   // Preview of derived username/password inside the modal
   const derivedCredentialPreview = newUserEmail
     .trim()
@@ -211,7 +199,8 @@ export default function UserRolesPage() {
           </button>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        {/* Account Summary Cards: Total, Online, Deactivated */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">
               {metrics.totalAccounts}
@@ -222,21 +211,13 @@ export default function UserRolesPage() {
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">
               {metrics.onlineCount}
             </span>
-            <span className="text-xs text-gray-400 font-medium mt-1">Active now</span>
-          </div>
-          <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
-            <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">
-              {metrics.pendingCount}
-            </span>
-            <span className="text-xs text-gray-400 font-medium mt-1">Pending account/s</span>
+            <span className="text-xs text-gray-400 font-medium mt-1">Online account/s</span>
           </div>
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex flex-col justify-between">
             <span className="text-2xl sm:text-3xl font-extrabold text-gray-900">
               {metrics.deactivatedCount}
             </span>
-            <span className="text-xs text-gray-400 font-medium mt-1">
-              Deactivated / Rejected account/s
-            </span>
+            <span className="text-xs text-gray-400 font-medium mt-1">Deactivated account/s</span>
           </div>
         </div>
 
@@ -285,8 +266,6 @@ export default function UserRolesPage() {
               <option value="All statuses">All statuses</option>
               <option value="Active">Active</option>
               <option value="Deactivated">Deactivated</option>
-              <option value="Pending">Pending</option>
-              <option value="Rejected">Rejected</option>
             </select>
           </div>
         </div>
@@ -317,16 +296,12 @@ export default function UserRolesPage() {
                       roleStr.toLowerCase() === 'administrator' ||
                       roleStr.toLowerCase() === 'admin';
                     const statusStr = user.status || 'Active';
-                    const isPending = statusStr.toLowerCase() === 'pending';
-                    const isRejected = statusStr.toLowerCase() === 'rejected';
                     const isDeactivated =
                       statusStr.toLowerCase() === 'deactivated' ||
-                      statusStr.toLowerCase() === 'inactive' ||
-                      isRejected;
+                      statusStr.toLowerCase() === 'inactive';
 
                     const isOnline =
                       !isDeactivated &&
-                      !isPending &&
                       user.last_seen &&
                       new Date().getTime() - new Date(user.last_seen).getTime() < 30000;
                     const initials = user.username
@@ -393,79 +368,17 @@ export default function UserRolesPage() {
                         <td className="py-4 px-6 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                              isRejected || statusStr.toLowerCase() === 'deactivated'
+                              isDeactivated
                                 ? 'bg-red-50 text-red-600 border border-red-200/60'
-                                : isPending
-                                ? 'bg-amber-50 text-amber-700 border border-amber-200/60'
                                 : 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
                             }`}
                           >
-                            {statusStr}
+                            {isDeactivated ? 'Deactivated' : 'Active'}
                           </span>
                         </td>
 
                         <td className="py-4 px-6 text-right whitespace-nowrap">
-                          {isPending ? (
-                            <div className="flex items-center justify-end space-x-2">
-                              <button
-                                type="button"
-                                onClick={() => handleStatusChange(user.AccID, 'Active')}
-                                title="Approve Account"
-                                className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 flex items-center justify-center transition-colors cursor-pointer"
-                              >
-                                <svg
-                                  className="w-4 h-4"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                  strokeWidth={2.5}
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    d="M5 13l4 4L19 7"
-                                  />
-                                </svg>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleStatusChange(user.AccID, 'Rejected')}
-                                title="Reject Account"
-                                className="w-8 h-8 rounded-xl bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 flex items-center justify-center transition-colors cursor-pointer"
-                              >
-                                <svg
-                                  className="w-4 h-4"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                  strokeWidth={2.5}
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    d="M6 18L18 6M6 6l12 12"
-                                  />
-                                </svg>
-                              </button>
-                            </div>
-                          ) : isRejected ? (
-                            <div className="flex items-center justify-end space-x-2">
-                              <button
-                                type="button"
-                                onClick={() => handleStatusChange(user.AccID, 'Active')}
-                                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
-                              >
-                                Approve
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteUser(user.AccID)}
-                                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 transition-colors cursor-pointer"
-                              >
-                                Delete
-                              </button>
-                            </div>
-                          ) : isAdmin ? (
+                          {isAdmin ? (
                             <span className="text-[11px] text-gray-400 font-medium italic">
                               Protected
                             </span>
@@ -475,16 +388,16 @@ export default function UserRolesPage() {
                               onClick={() =>
                                 handleStatusChange(
                                   user.AccID,
-                                  statusStr.toLowerCase() === 'active' ? 'Deactivated' : 'Active'
+                                  isDeactivated ? 'Active' : 'Deactivated'
                                 )
                               }
                               className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer border ${
-                                statusStr.toLowerCase() !== 'active'
+                                isDeactivated
                                   ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-100'
                               }`}
                             >
-                              {statusStr.toLowerCase() !== 'active' ? 'Activate' : 'Deactivate'}
+                              {isDeactivated ? 'Activate' : 'Deactivate'}
                             </button>
                           )}
                         </td>

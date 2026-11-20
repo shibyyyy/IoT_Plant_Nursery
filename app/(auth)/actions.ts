@@ -30,7 +30,7 @@ const transporter = nodemailer.createTransport({
 
 export async function loginAction(prevState: any, formData: FormData) {
   const username = (formData.get('username') as string)?.trim();
-  const password = (formData.get('password') as string);
+  const password = formData.get('password') as string;
 
   if (!username || !password) {
     return { error: 'Please fill in all fields.' };
@@ -59,7 +59,9 @@ export async function loginAction(prevState: any, formData: FormData) {
 
     const accountStatus = user.status ? user.status.toLowerCase() : 'active';
     if (accountStatus === 'pending') return { error: 'Account registration is still under review.' };
-    if (accountStatus === 'deactivated') return { error: 'Account deactivated, contact the Admin.' };
+    if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
+      return { error: 'Account deactivated, contact the Admin.' };
+    }
     if (accountStatus === 'rejected') return { error: 'Account registration rejected, contact the Admin.' };
 
     const cookieStore = await cookies();
@@ -71,7 +73,6 @@ export async function loginAction(prevState: any, formData: FormData) {
       path: '/',
       maxAge: 60 * 60 * 24,
     });
-
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
     console.error('Login error:', err);
@@ -100,37 +101,46 @@ export async function logoutAction() {
 export async function forgotPasswordAction(prevState: any, formData: FormData) {
   const email = (formData.get('email') as string)?.trim();
 
-  if (!email) return { error: 'Please enter your email address.' };
+  if (!email) {
+    return { error: 'Please enter your email address.', email: '' };
+  }
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
-  if (!emailRegex.test(email)) return { error: 'Please enter a valid email address.' };
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  if (!emailRegex.test(email)) {
+    return { error: 'Please enter a valid email address.', email };
+  }
 
   try {
-    // 1. Fetch user including their status
+    // 1. Check if the email exists in UserAcc
     const { data: user, error } = await supabase
       .from('UserAcc')
       .select('AccID, email, status')
       .ilike('email', email)
       .maybeSingle();
 
-    if (error) return { error: 'An unexpected error occurred. Please try again.' };
-    if (!user) return { success: true, message: 'If an account exists, a reset link will be sent.' };
-
-    // 2. Check if account is restricted (Pending, Deactivated, Rejected/Deleted)
-    const accountStatus = user.status ? user.status.toLowerCase() : 'active';
-    
-    if (accountStatus === 'pending') {
-      return { error: 'This account is under review.' };
+    if (error) {
+      return { error: 'An unexpected error occurred. Please try again.', email };
     }
-    if (accountStatus === 'deactivated') {
-      return { error: 'This account is deactivated.' };
+
+    if (!user) {
+      return { error: 'Account does not exist.', email };
+    }
+
+    // 2. Check if account is restricted
+    const accountStatus = user.status ? user.status.toLowerCase() : 'active';
+
+    if (accountStatus === 'pending') {
+      return { error: 'This account is under review.', email };
+    }
+    if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
+      return { error: 'This account is deactivated.', email };
     }
     if (['rejected', 'deleted'].includes(accountStatus)) {
-      return { error: 'This account does not exist.' };
+      return { error: 'Account does not exist.', email };
     }
 
     const resetToken = crypto.randomBytes(32).toString('hex');
-    const expiry = new Date(Date.now() + 3600000).toISOString(); 
+    const expiry = new Date(Date.now() + 3600000).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
@@ -157,14 +167,16 @@ export async function forgotPasswordAction(prevState: any, formData: FormData) {
           <p style="color: #666; font-size: 14px;">This link will expire in 1 hour.</p>
           <p style="color: #666; font-size: 14px;">If you didn't request this, you can safely ignore this email.</p>
         </div>
-      `
+      `,
     });
 
-    return { success: true, message: 'If an account exists, a reset link has been sent to your email.' };
-
+    return {
+      success: true,
+      message: 'Password reset instructions have been sent to your email.',
+    };
   } catch (err: any) {
     console.error('Forgot password error:', err);
-    return { error: 'An unexpected error occurred. Please try again.' };
+    return { error: 'An unexpected error occurred. Please try again.', email };
   }
 }
 
@@ -176,12 +188,14 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
   if (!token) return { error: 'Invalid or missing reset token.' };
   if (!password || !confirmPassword) return { error: 'Please fill in all fields.' };
   if (password !== confirmPassword) return { error: 'Passwords do not match.' };
-  if (password.length < 8 || password.length > 64) return { error: 'Password must be 8-64 characters.' };
+  if (password.length < 8 || password.length > 64) {
+    return { error: 'Password must be 8-64 characters.' };
+  }
 
   try {
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('AccID, reset_token_expiry')
+      .select('AccID, password, reset_token_expiry')
       .eq('reset_token', token)
       .maybeSingle();
 
@@ -191,20 +205,34 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
       return { error: 'This reset link has expired. Please request a new one.' };
     }
 
+    // Prevent reusing the currently stored password
+    let isSamePassword = false;
+    if (user.password && (user.password.startsWith('$2a$') || user.password.startsWith('$2b$'))) {
+      isSamePassword = bcrypt.compareSync(password, user.password);
+    } else {
+      isSamePassword = user.password === password;
+    }
+
+    if (isSamePassword) {
+      return {
+        error: 'You already used this password. Would you like to login again?',
+        isSamePassword: true,
+      };
+    }
+
     const salt = bcrypt.genSaltSync(10);
     const hashedPassword = bcrypt.hashSync(password, salt);
 
     const { error: updateError } = await supabase
       .from('UserAcc')
-      .update({ 
+      .update({
         password: hashedPassword,
         reset_token: null,
-        reset_token_expiry: null
+        reset_token_expiry: null,
       })
       .eq('AccID', user.AccID);
 
     if (updateError) throw updateError;
-
   } catch (err: any) {
     console.error('Reset password error:', err);
     return { error: 'An unexpected error occurred. Please try again.' };

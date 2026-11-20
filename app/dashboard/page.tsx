@@ -4,14 +4,15 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   ResponsiveContainer,
+  ComposedChart,
   AreaChart,
   Area,
-  BarChart,
-  Bar,
   XAxis,
   YAxis,
   Tooltip,
   CartesianGrid,
+  ReferenceLine,
+  ReferenceArea,
 } from 'recharts';
 import {
   useSettings,
@@ -79,6 +80,48 @@ const metricConfig: Record<
   },
 };
 
+function formatDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0m';
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = Math.floor(totalSeconds % 60);
+
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m`;
+  }
+  return `${seconds}s`;
+}
+
+function parseTelemetryTimestampMs(item: any): number | null {
+  if (item?.created_at) {
+    const parsed = Date.parse(item.created_at);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+
+  const rawTime = String(item?.time || '').trim();
+  if (!rawTime) return null;
+
+  const match = rawTime.match(
+    /(?:(\d{1,2})\/(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i
+  );
+  if (!match) return null;
+
+  const day = match[1] ? Number(match[1]) : 1;
+  const month = match[2] ? Number(match[2]) - 1 : 0;
+  let hours = Number(match[3]);
+  const minutes = Number(match[4]);
+  const seconds = match[5] ? Number(match[5]) : 0;
+  const meridiem = match[6]?.toUpperCase();
+
+  if (meridiem === 'PM' && hours < 12) hours += 12;
+  if (meridiem === 'AM' && hours === 12) hours = 0;
+
+  return Date.UTC(2026, month, day, hours, minutes, seconds);
+}
+
 export default function DashboardPage() {
   const { readingStyle } = useSettings();
 
@@ -89,12 +132,22 @@ export default function DashboardPage() {
   const [username, setUsername] = useState('Loading...');
   const [nurseryName, setNurseryName] = useState('Letsugas');
 
-  const [latestStats, setLatestStats] = useState({
+  const [latestStats, setLatestStats] = useState<{
+    temperature: number;
+    soil: number;
+    rain: number;
+    water_lvl: number;
+    plant: string;
+    created_at?: string | null;
+    rain_duration?: number | null;
+  }>({
     temperature: 24.0,
     soil: 65,
     rain: 0,
     water_lvl: 50,
     plant: 'Letsugas',
+    created_at: null,
+    rain_duration: null,
   });
 
   const [chartHistory, setChartHistory] = useState<any[]>([]);
@@ -183,7 +236,21 @@ export default function DashboardPage() {
     getDescriptive,
   } = activeConfig;
 
-  // Normalize and slice chart data according to the selected sample window
+  // Format the anchor timestamp from the latest EnvParam reading
+  const latestReadingLabel = useMemo(() => {
+    if (!isMounted || !latestStats.created_at) return null;
+    const d = new Date(latestStats.created_at);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  }, [isMounted, latestStats.created_at]);
+
+  // Normalize, slice, and enrich points anchored to the latest EnvParam reading
   const filteredChartData = useMemo(() => {
     const normalized = chartHistory
       .map((item) => {
@@ -196,24 +263,99 @@ export default function DashboardPage() {
       })
       .filter(Boolean);
 
-    if (sampleWindow === 'ALL') return normalized;
-    const limit = Number(sampleWindow);
-    return normalized.slice(-limit);
+    const sliced = sampleWindow === 'ALL' ? normalized : normalized.slice(-Number(sampleWindow));
+
+    if (metricFilter !== 'Rain') return sliced;
+
+    return sliced.map((point: any, idx: number) => {
+      const nextPoint = sliced[idx + 1];
+      if (!nextPoint) {
+        return {
+          ...point,
+          intervalSeconds: null,
+          nextTime: null,
+          isLatestReading: true,
+        };
+      }
+
+      const t0 = parseTelemetryTimestampMs(point);
+      const t1 = parseTelemetryTimestampMs(nextPoint);
+      let intervalSeconds: number | null = null;
+
+      if (t0 !== null && t1 !== null) {
+        let diffSec = Math.round((t1 - t0) / 1000);
+        if (diffSec < 0) diffSec += 86400;
+        intervalSeconds = Math.max(0, diffSec);
+      }
+
+      return {
+        ...point,
+        intervalSeconds,
+        nextTime: nextPoint.time,
+        isLatestReading: false,
+      };
+    });
   }, [chartHistory, metricFilter, sampleWindow]);
 
-  // Compute summary metrics for the currently displayed window
+  // Compute summary metrics anchored to the latest reading in EnvParam
   const chartSummary = useMemo(() => {
     if (filteredChartData.length === 0) return null;
 
     if (metricFilter === 'Rain') {
-      const rainyCount = filteredChartData.filter((d: any) => d.value === 1).length;
-      const dryCount = filteredChartData.length - rainyCount;
-      const rainPct = Math.round((rainyCount / filteredChartData.length) * 100);
+      let rainSeconds = 0;
+      let sunSeconds = 0;
+      let rainEpisodes = 0;
+      let rainyReadings = 0;
+      let sunnyReadings = 0;
+
+      for (let i = 0; i < filteredChartData.length; i++) {
+        const point = filteredChartData[i];
+        const isWet = point.value === 1;
+
+        if (isWet) {
+          rainyReadings++;
+          if (i === 0 || filteredChartData[i - 1].value === 0) {
+            rainEpisodes++;
+          }
+        } else {
+          sunnyReadings++;
+        }
+
+        if (typeof point.intervalSeconds === 'number' && point.intervalSeconds > 0) {
+          if (isWet) {
+            rainSeconds += point.intervalSeconds;
+          } else {
+            sunSeconds += point.intervalSeconds;
+          }
+        }
+      }
+
+      // Use stored rain_duration from the latest EnvParam row if interval timestamps aren't spanned
+      const effectiveRainSeconds =
+        rainSeconds > 0
+          ? rainSeconds
+          : typeof latestStats.rain_duration === 'number' && latestStats.rain_duration > 0
+          ? latestStats.rain_duration
+          : 0;
+
+      const totalTrackedSeconds = effectiveRainSeconds + sunSeconds;
+      const rainFrequencyPct =
+        totalTrackedSeconds > 0
+          ? Math.round((effectiveRainSeconds / totalTrackedSeconds) * 100)
+          : Math.round((rainyReadings / filteredChartData.length) * 100);
+
+      const latestIsRaining = latestStats.rain > 0;
+
       return {
-        isRain: true,
-        rainyCount,
-        dryCount,
-        rainPct,
+        isRain: true as const,
+        rainSeconds: effectiveRainSeconds,
+        sunSeconds,
+        hasDurationData: totalTrackedSeconds > 0,
+        rainEpisodes,
+        rainyReadings,
+        sunnyReadings,
+        rainFrequencyPct,
+        latestIsRaining,
       };
     }
 
@@ -223,12 +365,12 @@ export default function DashboardPage() {
     const avg = Number((values.reduce((acc, v) => acc + v, 0) / values.length).toFixed(1));
 
     return {
-      isRain: false,
+      isRain: false as const,
       min,
       avg,
       max,
     };
-  }, [filteredChartData, metricFilter]);
+  }, [filteredChartData, metricFilter, latestStats.rain, latestStats.rain_duration]);
 
   // Gate readingStyle behind isMounted to prevent SSR/client hydration mismatch
   const effectiveReadingStyle = isMounted ? readingStyle : 'Statistical';
@@ -284,22 +426,42 @@ export default function DashboardPage() {
 
   const renderCustomTooltip = ({ active, payload, label }: any) => {
     if (!active || !payload || !payload.length) return null;
+    const point = payload[0].payload;
     const rawVal = Number(payload[0].value);
-    const formattedStat =
-      metricFilter === 'Rain' ? (rawVal === 1 ? 'Raining (1)' : 'Sunny (0)') : `${rawVal}${graphUnit}`;
+    const isRainMetric = metricFilter === 'Rain';
+    const isWet = isRainMetric && rawVal === 1;
+
+    const dotColor = isRainMetric ? (isWet ? '#3b4cb8' : '#f59e0b') : graphColor;
+    const formattedStat = isRainMetric
+      ? isWet
+        ? 'Raining'
+        : 'Sunny'
+      : `${rawVal}${graphUnit}`;
     const descriptiveLabel = getDescriptive(rawVal);
 
     return (
       <div className="bg-white/95 backdrop-blur-sm border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-lg text-xs space-y-1">
-        <p className="text-gray-400 font-medium">{label}</p>
+        <p className="text-gray-400 font-medium">
+          {isRainMetric && point?.nextTime ? `${label} → ${point.nextTime}` : label}
+        </p>
         <div className="flex items-center space-x-2">
           <span
             className="w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: graphColor }}
+            style={{ backgroundColor: dotColor }}
           />
           <span className="font-bold text-gray-900 text-sm">{formattedStat}</span>
         </div>
         <p className="text-[11px] font-medium text-gray-500">{descriptiveLabel}</p>
+        {isRainMetric && (
+          <p
+            className="text-[11px] font-semibold pt-1 border-t border-gray-100"
+            style={{ color: isWet ? '#3b4cb8' : '#d97706' }}
+          >
+            {typeof point?.intervalSeconds === 'number' && point.intervalSeconds > 0
+              ? `${isWet ? 'Rain' : 'Sun'} interval: ${formatDuration(point.intervalSeconds)}`
+              : 'Latest EnvParam reading'}
+          </p>
+        )}
       </div>
     );
   };
@@ -641,7 +803,11 @@ export default function DashboardPage() {
               <button
                 type="button"
                 onClick={() => setIsLivePaused((prev) => !prev)}
-                title={isLivePaused ? 'Resume 5-second auto-refresh' : 'Pause auto-refresh while inspecting'}
+                title={
+                  isLivePaused
+                    ? 'Resume 5-second auto-refresh'
+                    : 'Pause auto-refresh while inspecting'
+                }
                 className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
                   isLivePaused
                     ? 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
@@ -657,8 +823,10 @@ export default function DashboardPage() {
               </button>
             </div>
             <p className="text-xs text-gray-500 mt-0.5">
-              Showing {filteredChartData.length} recent reading{filteredChartData.length === 1 ? '' : 's'} for{' '}
+              Showing {filteredChartData.length} reading
+              {filteredChartData.length === 1 ? '' : 's'} for{' '}
               <span className="font-semibold text-gray-700">{metricFilter}</span>
+              {latestReadingLabel ? ` · Latest reading: ${latestReadingLabel}` : ''}
             </p>
           </div>
 
@@ -726,36 +894,102 @@ export default function DashboardPage() {
 
         {/* Window Summary Strip */}
         {isMounted && !isSwitchingMetric && chartSummary && (
-          <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
+          <>
             {chartSummary.isRain ? (
-              <>
-                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Sunny Intervals
-                  </span>
-                  <span className="text-sm sm:text-base font-bold text-gray-800">
-                    {chartSummary.dryCount}
-                  </span>
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4">
+                  {/* 1. RAIN DURATION */}
+                  <div className="bg-blue-50/60 border border-blue-100 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-blue-700/80 uppercase tracking-wider">
+                        Rain Duration
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-[#3b4cb8]" />
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-[#3b4cb8]">
+                        {chartSummary.hasDurationData
+                          ? formatDuration(chartSummary.rainSeconds)
+                          : `${chartSummary.rainyReadings} reading${
+                              chartSummary.rainyReadings === 1 ? '' : 's'
+                            }`}
+                      </span>
+                      <span className="text-xs font-medium text-gray-500">
+                        ({chartSummary.rainyReadings} wet check-in
+                        {chartSummary.rainyReadings === 1 ? '' : 's'})
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 2. SUN DURATION */}
+                  <div className="bg-amber-50/60 border border-amber-100 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-amber-700/80 uppercase tracking-wider">
+                        Sun Duration
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-[#f59e0b]" />
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-amber-600">
+                        {chartSummary.hasDurationData
+                          ? formatDuration(chartSummary.sunSeconds)
+                          : `${chartSummary.sunnyReadings} reading${
+                              chartSummary.sunnyReadings === 1 ? '' : 's'
+                            }`}
+                      </span>
+                      <span className="text-xs font-medium text-gray-500">
+                        ({chartSummary.sunnyReadings} dry check-in
+                        {chartSummary.sunnyReadings === 1 ? '' : 's'})
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 3. FREQUENCY OF RAIN */}
+                  <div className="bg-gray-50/90 border border-gray-100 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                        Rain Frequency
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          chartSummary.latestIsRaining
+                            ? 'bg-blue-100 text-[#3b4cb8]'
+                            : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        Latest: {chartSummary.latestIsRaining ? 'Raining' : 'Sunny'}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-gray-900">
+                        {chartSummary.rainEpisodes}{' '}
+                        {chartSummary.rainEpisodes === 1 ? 'shower' : 'showers'}
+                      </span>
+                      <span className="text-xs font-semibold text-[#3b4cb8]">
+                        ({chartSummary.rainFrequencyPct}% of{' '}
+                        {chartSummary.hasDurationData ? 'time' : 'readings'})
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Rainy Intervals
-                  </span>
-                  <span className="text-sm sm:text-base font-bold text-gray-800">
-                    {chartSummary.rainyCount}
-                  </span>
+
+                {/* Interval Legend */}
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
+                  <div className="flex items-center space-x-4">
+                    <span className="inline-flex items-center space-x-1.5 font-medium">
+                      <span className="w-3 h-2.5 rounded-xs bg-[#3b4cb8]/25 border border-[#3b4cb8]" />
+                      <span>Rain interval</span>
+                    </span>
+                    <span className="inline-flex items-center space-x-1.5 font-medium">
+                      <span className="w-3 h-2.5 rounded-xs bg-[#f59e0b]/25 border border-[#f59e0b]" />
+                      <span>Sunny interval</span>
+                    </span>
+                  </div>
+                  <span>Hover any point to inspect exact interval duration</span>
                 </div>
-                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Rain Frequency
-                  </span>
-                  <span className="text-sm sm:text-base font-bold" style={{ color: graphColor }}>
-                    {chartSummary.rainPct}%
-                  </span>
-                </div>
-              </>
+              </div>
             ) : (
-              <>
+              <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
                     Window Low
@@ -783,9 +1017,9 @@ export default function DashboardPage() {
                     {graphUnit}
                   </span>
                 </div>
-              </>
+              </div>
             )}
-          </div>
+          </>
         )}
 
         {/* Chart Canvas */}
@@ -796,16 +1030,41 @@ export default function DashboardPage() {
             </span>
           ) : filteredChartData.length === 0 ? (
             <span className="text-gray-400 text-sm font-medium">
-              No recent {metricFilter.toLowerCase()} trend data available.
+              No {metricFilter.toLowerCase()} readings found in EnvParam.
             </span>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
               {metricFilter === 'Rain' ? (
-                <BarChart
+                <ComposedChart
                   data={filteredChartData}
                   margin={{ top: 12, right: 16, left: 4, bottom: 0 }}
                 >
+                  <defs>
+                    <linearGradient id="rainStateGradient" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b4cb8" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#3b4cb8" stopOpacity={0.04} />
+                    </linearGradient>
+                  </defs>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+
+                  {/* Shaded background bands highlighting alternating Rain vs. Sun intervals */}
+                  {filteredChartData.map((point: any, idx: number) => {
+                    if (!point.nextTime || point.time === point.nextTime) return null;
+                    const isWet = point.value === 1;
+                    return (
+                      <ReferenceArea
+                        key={`interval-band-${idx}`}
+                        x1={point.time}
+                        x2={point.nextTime}
+                        fill={isWet ? '#3b4cb8' : '#f59e0b'}
+                        fillOpacity={isWet ? 0.12 : 0.08}
+                        ifOverflow="extendDomain"
+                      />
+                    );
+                  })}
+
+                  <ReferenceLine y={1} stroke="#c7d2fe" strokeDasharray="4 4" />
+                  <ReferenceLine y={0} stroke="#fde68a" strokeDasharray="4 4" />
                   <XAxis
                     dataKey="time"
                     stroke="#9ca3af"
@@ -817,22 +1076,48 @@ export default function DashboardPage() {
                   <YAxis
                     domain={graphDomain}
                     ticks={graphTicks}
-                    stroke="#9ca3af"
+                    padding={{ top: 22, bottom: 22 }}
+                    stroke="#6b7280"
                     fontSize={11}
+                    fontWeight={600}
                     tickLine={false}
                     axisLine={false}
                     tickFormatter={tickFormatter}
-                    width={54}
+                    width={56}
                   />
-                  <Tooltip content={renderCustomTooltip} cursor={{ fill: '#f3f4f6' }} />
-                  <Bar
+                  <Tooltip content={renderCustomTooltip} />
+                  <Area
+                    type="stepAfter"
                     dataKey="value"
-                    fill={graphColor}
-                    radius={[6, 6, 0, 0]}
-                    maxBarSize={28}
+                    stroke="#3b4cb8"
+                    strokeWidth={2.5}
+                    fillOpacity={1}
+                    fill="url(#rainStateGradient)"
+                    dot={(props: any) => {
+                      const { cx, cy, payload, index } = props;
+                      if (cx == null || cy == null) return <g key={`rain-empty-${index}`} />;
+                      const isWet = payload?.value === 1;
+                      return (
+                        <circle
+                          key={`rain-dot-${index}`}
+                          cx={cx}
+                          cy={cy}
+                          r={isWet ? 5 : 4}
+                          fill={isWet ? '#3b4cb8' : '#f59e0b'}
+                          stroke="#ffffff"
+                          strokeWidth={1.75}
+                        />
+                      );
+                    }}
+                    activeDot={{
+                      r: 6,
+                      fill: '#3b4cb8',
+                      stroke: '#ffffff',
+                      strokeWidth: 2,
+                    }}
                     isAnimationActive={false}
                   />
-                </BarChart>
+                </ComposedChart>
               ) : (
                 <AreaChart
                   data={filteredChartData}
@@ -871,7 +1156,11 @@ export default function DashboardPage() {
                     strokeWidth={2.5}
                     fillOpacity={1}
                     fill="url(#colorGradient)"
-                    dot={filteredChartData.length <= 15 ? { r: 3, fill: graphColor, strokeWidth: 0 } : false}
+                    dot={
+                      filteredChartData.length <= 15
+                        ? { r: 3, fill: graphColor, strokeWidth: 0 }
+                        : false
+                    }
                     activeDot={{ r: 5, fill: graphColor, stroke: '#ffffff', strokeWidth: 2 }}
                     isAnimationActive={false}
                   />

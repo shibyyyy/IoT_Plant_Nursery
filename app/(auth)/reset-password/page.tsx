@@ -15,8 +15,13 @@ function ResetPasswordForm() {
     return (
       <div className="text-center p-8 bg-white rounded-xl shadow-[0_0_40px_rgba(0,0,0,0.05)] border border-gray-100">
         <h2 className="text-xl font-bold text-red-600 mb-2">Invalid Link</h2>
-        <p className="text-sm text-gray-500 mb-6">This password reset link is invalid or missing a secure token.</p>
-        <Link href="/forgot-password" className="text-sm font-semibold text-white bg-black px-4 py-2 rounded-md">
+        <p className="text-sm text-gray-500 mb-6">
+          This password reset link is invalid or missing a secure token.
+        </p>
+        <Link
+          href="/forgot-password"
+          className="text-sm font-semibold text-white bg-black px-4 py-2 rounded-md"
+        >
           Request a new link
         </Link>
       </div>
@@ -24,12 +29,22 @@ function ResetPasswordForm() {
   }
 
   return (
-    <form action={formAction} className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]">
+    <form
+      action={formAction}
+      className="bg-white border border-gray-100 rounded-xl p-8 shadow-[0_0_40px_rgba(0,0,0,0.05)]"
+    >
       <div className="space-y-4">
-        
         {state?.error && (
-          <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-lg text-xs font-medium">
-            {state.error}
+          <div className="p-3 bg-red-50 border border-red-200 text-red-600 rounded-lg text-xs font-medium space-y-1.5">
+            <p>{state.error}</p>
+            {state.isSamePassword && (
+              <Link
+                href="/"
+                className="inline-block font-bold underline text-red-700 hover:text-red-900"
+              >
+                Log in again &rarr;
+              </Link>
+            )}
           </div>
         )}
 
@@ -38,8 +53,8 @@ function ResetPasswordForm() {
 
         <div className="space-y-1.5">
           <label className="text-sm font-medium text-gray-700 block">New Password</label>
-          <input 
-            type="password" 
+          <input
+            type="password"
             name="password"
             required
             minLength={8}
@@ -50,8 +65,8 @@ function ResetPasswordForm() {
 
         <div className="space-y-1.5">
           <label className="text-sm font-medium text-gray-700 block">Confirm Password</label>
-          <input 
-            type="password" 
+          <input
+            type="password"
             name="confirmPassword"
             required
             minLength={8}
@@ -60,14 +75,13 @@ function ResetPasswordForm() {
           />
         </div>
 
-        <button 
-          type="submit" 
+        <button
+          type="submit"
           disabled={isPending}
           className="w-full bg-[#2a2a2a] text-white font-medium py-3 rounded-md mt-2 hover:bg-black transition-colors cursor-pointer disabled:opacity-50"
         >
           {isPending ? 'Saving...' : 'Reset Password'}
         </button>
-
       </div>
     </form>
   );
@@ -81,7 +95,13 @@ export default function ResetPasswordPage() {
         <p className="text-gray-500 italic">Enter a strong password for your account</p>
       </div>
 
-      <Suspense fallback={<div className="text-center p-8 bg-white rounded-xl shadow border border-gray-100">Loading...</div>}>
+      <Suspense
+        fallback={
+          <div className="text-center p-8 bg-white rounded-xl shadow border border-gray-100">
+            Loading...
+          </div>
+        }
+      >
         <ResetPasswordForm />
       </Suspense>
     </div>

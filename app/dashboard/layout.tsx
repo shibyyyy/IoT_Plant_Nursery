@@ -8,7 +8,7 @@ import { usePathname } from 'next/navigation';
 import { SettingsProvider } from './SettingsContext';
 import { supabase as supabaseClient } from '../../utils/supabase';
 import { logoutAction } from '../(auth)/actions';
-import { fetchLayoutUserDataAction } from './actions'; 
+import { fetchLayoutUserDataAction } from './actions';
 
 interface NotificationItem {
   NotifID: number;
@@ -22,27 +22,50 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const pathname = usePathname();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [showDeactivatedPopup, setShowDeactivatedPopup] = useState(false);
   const [currentDate, setCurrentDate] = useState('');
-  
+
   const [userRole, setUserRole] = useState<string>('Staff');
   const [userName, setUserName] = useState<string>('Staff');
   const [userProfile, setUserProfile] = useState<string | null>(null);
-  
+
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
 
   const notificationRef = useRef<HTMLDivElement>(null);
   const isFetchingRef = useRef(false);
+  const isLoggingOutRef = useRef(false);
 
   useEffect(() => {
-    setCurrentDate(new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }));
+    setCurrentDate(
+      new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    );
 
     async function fetchUserDataAndNotifications() {
-      if (isFetchingRef.current) return; 
+      if (isFetchingRef.current || isLoggingOutRef.current) return;
       isFetchingRef.current = true;
 
       try {
         const layoutData = await fetchLayoutUserDataAction();
+
+        // Show deactivated notice pop-up immediately when status turns Deactivated
+        if (layoutData.deactivated) {
+          if (!isLoggingOutRef.current) {
+            isLoggingOutRef.current = true;
+            setShowNotifications(false);
+            setIsMobileMenuOpen(false);
+            setShowDeactivatedPopup(true);
+          }
+          return;
+        }
+
+        if (layoutData.unauthenticated) {
+          if (!isLoggingOutRef.current) {
+            isLoggingOutRef.current = true;
+            window.location.replace('/');
+          }
+          return;
+        }
 
         if (layoutData.success && layoutData.userData) {
           const { AccID, username, role, profile } = layoutData.userData;
@@ -72,7 +95,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           }
         }
       } catch (err) {
-        console.error("Error fetching user data or notifications:", err);
+        console.error('Error fetching user data or notifications:', err);
       } finally {
         isFetchingRef.current = false;
       }
@@ -82,18 +105,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     const intervalId = setInterval(() => {
       fetchUserDataAndNotifications();
-    }, 10000);
+    }, 4000);
+
+    const handleFocus = () => {
+      fetchUserDataAndNotifications();
+    };
 
     const handleClickOutside = (event: MouseEvent | TouchEvent) => {
       if (notificationRef.current && !notificationRef.current.contains(event.target as Node)) {
         setShowNotifications(false);
       }
     };
+
+    window.addEventListener('focus', handleFocus);
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('touchstart', handleClickOutside);
-    
+
     return () => {
       clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('touchstart', handleClickOutside);
     };
@@ -114,10 +144,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         .eq('NotifID', notifID);
 
       if (!error) {
-        setRecentNotifications(prev =>
-          prev.map(item => item.NotifID === notifID ? { ...item, isRead: true } : item)
+        setRecentNotifications((prev) =>
+          prev.map((item) => (item.NotifID === notifID ? { ...item, isRead: true } : item))
         );
-        setUnreadCount(prev => Math.max(0, prev - 1));
+        setUnreadCount((prev) => Math.max(0, prev - 1));
       }
     } catch (err) {
       console.error('Error marking notification as read:', err);
@@ -154,21 +184,81 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   return (
     <SettingsProvider>
       <div className="min-h-screen bg-gray-50/50 text-black font-sans flex relative">
-        
+        {/* ACCOUNT DEACTIVATED NOTICE POP-UP */}
+        {showDeactivatedPopup && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="deactivated-notice-title"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+          >
+            <div className="w-full max-w-md bg-white border border-gray-100 rounded-2xl shadow-2xl p-6 space-y-5">
+              <div className="flex items-start space-x-3.5">
+                <div className="w-10 h-10 rounded-full bg-red-50 border border-red-100 text-red-600 flex items-center justify-center shrink-0">
+                  <svg
+                    className="w-5 h-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                    />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <h2
+                    id="deactivated-notice-title"
+                    className="text-base sm:text-lg font-extrabold text-gray-900"
+                  >
+                    Account Deactivated
+                  </h2>
+                  <p className="text-xs sm:text-sm text-gray-600 leading-relaxed">
+                    Your account has been deactivated by an administrator. You have been logged out
+                    of your session.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => window.location.replace('/')}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-red-600 text-white hover:bg-red-700 transition-colors shadow-xs cursor-pointer"
+                >
+                  OK, Back to Login
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {isMobileMenuOpen && (
-          <div 
-            onClick={() => setIsMobileMenuOpen(false)} 
+          <div
+            onClick={() => setIsMobileMenuOpen(false)}
             className="fixed inset-0 bg-black/50 z-30 md:hidden backdrop-blur-xs"
           />
         )}
 
-        <aside className={`w-64 bg-[#1da055] text-white flex flex-col justify-between p-6 fixed inset-y-0 left-0 z-40 shadow-xl transform transition-transform duration-300 ease-in-out ${
-          isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
-        }`}>
+        <aside
+          className={`w-64 bg-[#1da055] text-white flex flex-col justify-between p-6 fixed inset-y-0 left-0 z-40 shadow-xl transform transition-transform duration-300 ease-in-out ${
+            isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+          }`}
+        >
           <div>
             <div className="flex items-center justify-between mb-8">
-              <Image src="/assets/logo1.2.png" alt="Sproutly Logo" width={120} height={32} className="object-contain h-8 w-auto" priority />
-              <button 
+              <Image
+                src="/assets/logo1.2.png"
+                alt="Sproutly Logo"
+                width={120}
+                height={32}
+                className="object-contain h-8 w-auto"
+                priority
+              />
+              <button
                 onClick={() => setIsMobileMenuOpen(false)}
                 className="md:hidden text-white p-1.5 hover:bg-black/10 rounded-lg font-bold"
               >
@@ -177,14 +267,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div className="mb-6">
-              <p className="text-xs uppercase tracking-wider text-green-200 font-semibold mb-3">Workspace</p>
+              <p className="text-xs uppercase tracking-wider text-green-200 font-semibold mb-3">
+                Workspace
+              </p>
               <nav className="space-y-1">
                 {navItems.map((item) => {
                   const isActive = pathname === item.href;
                   return (
-                    <Link 
+                    <Link
                       key={item.name}
-                      href={item.href} 
+                      href={item.href}
                       className={`w-full flex items-center justify-between px-4 py-2.5 rounded-xl font-medium transition-colors ${
                         isActive ? 'bg-black/20 text-white' : 'hover:bg-black/10 text-green-50'
                       }`}
@@ -202,17 +294,27 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div>
-              <p className="text-xs uppercase tracking-wider text-green-200 font-semibold mb-3">Preferences</p>
-              <Link href="/dashboard/settings" className={`w-full flex items-center space-x-3 px-4 py-2.5 rounded-xl font-medium transition-colors text-sm ${
-                pathname === '/dashboard/settings' ? 'bg-black/20 text-white' : 'hover:bg-black/10 text-green-50'
-              }`}>
+              <p className="text-xs uppercase tracking-wider text-green-200 font-semibold mb-3">
+                Preferences
+              </p>
+              <Link
+                href="/dashboard/settings"
+                className={`w-full flex items-center space-x-3 px-4 py-2.5 rounded-xl font-medium transition-colors text-sm ${
+                  pathname === '/dashboard/settings'
+                    ? 'bg-black/20 text-white'
+                    : 'hover:bg-black/10 text-green-50'
+                }`}
+              >
                 <span>Settings</span>
               </Link>
             </div>
           </div>
 
           <div className="flex items-center justify-between pt-4 border-t border-green-600">
-            <Link href="/dashboard/profile" className="flex items-center space-x-3 hover:opacity-80 transition-opacity truncate">
+            <Link
+              href="/dashboard/profile"
+              className="flex items-center space-x-3 hover:opacity-80 transition-opacity truncate"
+            >
               {/* Sidebar Profile Image or Initials */}
               <div className="w-9 h-9 rounded-full bg-white text-[#1da055] font-bold flex items-center justify-center shrink-0 text-xs overflow-hidden shadow-inner">
                 {userProfile ? (
@@ -228,13 +330,23 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </Link>
 
             <form action={logoutAction}>
-              <button 
-                type="submit" 
-                className="text-green-100 hover:text-white transition-colors shrink-0 ml-2 cursor-pointer bg-transparent border-none p-0 flex items-center" 
+              <button
+                type="submit"
+                className="text-green-100 hover:text-white transition-colors shrink-0 ml-2 cursor-pointer bg-transparent border-none p-0 flex items-center"
                 title="Logout"
               >
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"
+                  />
                 </svg>
               </button>
             </form>
@@ -242,16 +354,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </aside>
 
         <div className="flex-1 ml-0 md:ml-64 flex flex-col min-h-screen w-full overflow-x-hidden">
-          
           <header className="h-17 bg-white border-b border-gray-200 flex items-center justify-between px-4 sm:px-8 sticky top-0 z-30">
             <div className="flex items-center space-x-2 text-xs sm:text-sm text-gray-700 font-bold truncate">
-              <button 
+              <button
                 onClick={() => setIsMobileMenuOpen(true)}
                 className="md:hidden p-1.5 rounded-lg hover:bg-gray-100 text-gray-700 focus:outline-none"
                 aria-label="Open menu"
               >
-                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+                <svg
+                  className="w-5 h-5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M4 6h16M4 12h16M4 18h16"
+                  />
                 </svg>
               </button>
 
@@ -265,16 +386,28 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   {currentDate}
                 </span>
 
-                <button 
-                  type="button" 
-                  onClick={() => setShowNotifications(prev => !prev)} 
+                <button
+                  type="button"
+                  onClick={() => setShowNotifications((prev) => !prev)}
                   className="relative p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-600 focus:outline-none cursor-pointer"
                   aria-label="Toggle notifications"
                 >
-                  <svg className="w-5 h-5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                  <svg
+                    className="w-5 h-5 pointer-events-none"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
+                    />
                   </svg>
-                  {unreadCount > 0 && <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-red-500 rounded-full animate-pulse pointer-events-none"></span>}
+                  {unreadCount > 0 && (
+                    <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-red-500 rounded-full animate-pulse pointer-events-none"></span>
+                  )}
                 </button>
 
                 {showNotifications && (
@@ -288,9 +421,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                           </span>
                         )}
                       </div>
-                      <button 
-                        type="button" 
-                        onClick={() => setShowNotifications(false)} 
+                      <button
+                        type="button"
+                        onClick={() => setShowNotifications(false)}
                         className="text-xs font-semibold text-gray-400 hover:text-black border border-gray-200 px-2.5 py-1 rounded-lg cursor-pointer"
                       >
                         Close
@@ -299,19 +432,28 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
                     <div className="space-y-3 max-h-41.25 overflow-y-auto mb-3 pr-2 overscroll-contain scroll-smooth">
                       {recentNotifications.length > 0 ? (
-                        recentNotifications.map(notif => {
+                        recentNotifications.map((notif) => {
                           const dateObj = new Date(notif.created_at);
-                          const timeString = isNaN(dateObj.getTime()) 
-                            ? notif.created_at 
-                            : dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ', ' + dateObj.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+                          const timeString = isNaN(dateObj.getTime())
+                            ? notif.created_at
+                            : dateObj.toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              }) +
+                              ', ' +
+                              dateObj.toLocaleDateString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                year: 'numeric',
+                              });
 
                           return (
-                            <div 
-                              key={notif.NotifID} 
+                            <div
+                              key={notif.NotifID}
                               onClick={() => handlePopupMarkAsRead(notif.NotifID, notif.isRead)}
                               className={`p-3 rounded-xl relative transition-colors cursor-pointer border shrink-0 ${
-                                !notif.isRead 
-                                  ? 'bg-sky-50/60 border-sky-100 hover:bg-sky-50' 
+                                !notif.isRead
+                                  ? 'bg-sky-50/60 border-sky-100 hover:bg-sky-50'
                                   : 'bg-gray-50 border-gray-100 hover:bg-gray-100'
                               }`}
                             >
@@ -332,8 +474,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                       )}
                     </div>
 
-                    <Link 
-                      href="/dashboard/notifications" 
+                    <Link
+                      href="/dashboard/notifications"
                       onClick={() => setShowNotifications(false)}
                       className="block text-center w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2.5 rounded-xl text-xs transition-colors shrink-0"
                     >
@@ -346,7 +488,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </header>
 
           {children}
-          
         </div>
       </div>
     </SettingsProvider>

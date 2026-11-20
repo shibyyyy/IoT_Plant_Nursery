@@ -54,24 +54,24 @@ export async function fetchUsersDataAction(
     }
 
     const now = Date.now();
+    let activeCount = 0;
     let onlineCount = 0;
     let adminCount = 0;
-    let pendingCount = 0;
     let deactivatedCount = 0;
 
-    // Single pass to compute all metrics
+    // Single pass to compute Total, Active, and Deactivated account metrics
     for (const u of users) {
       const roleLower = (u.role || '').toLowerCase();
       const statusLower = (u.status || 'Active').toLowerCase();
-      const isDeactivated = ['deactivated', 'inactive', 'rejected'].includes(statusLower);
-      const isPending = statusLower === 'pending';
+      const isDeactivated = ['deactivated', 'inactive'].includes(statusLower);
 
       if (roleLower === 'administrator' || roleLower === 'admin') adminCount++;
-      if (isPending) pendingCount++;
-      if (isDeactivated) deactivatedCount++;
 
-      if (!isDeactivated && !isPending && u.last_seen) {
-        if (now - new Date(u.last_seen).getTime() < 30000) {
+      if (isDeactivated) {
+        deactivatedCount++;
+      } else {
+        activeCount++;
+        if (u.last_seen && now - new Date(u.last_seen).getTime() < 30000) {
           onlineCount++;
         }
       }
@@ -91,8 +91,11 @@ export async function fetchUsersDataAction(
         roleFilter === 'All roles' || user.role?.toLowerCase() === roleFilterLower;
 
       const userStatus = (user.status || 'Active').toLowerCase();
+      const isUserDeactivated = ['deactivated', 'inactive'].includes(userStatus);
       const matchesStatus =
-        statusFilter === 'All statuses' || userStatus === statusFilterLower;
+        statusFilter === 'All statuses' ||
+        (statusFilterLower === 'active' && !isUserDeactivated) ||
+        (statusFilterLower === 'deactivated' && isUserDeactivated);
 
       return matchesSearch && matchesRole && matchesStatus;
     });
@@ -102,9 +105,9 @@ export async function fetchUsersDataAction(
       users: filteredUsers,
       metrics: {
         totalAccounts: users.length,
+        activeCount,
         onlineCount,
         adminCount,
-        pendingCount,
         deactivatedCount,
       },
     };
@@ -115,9 +118,9 @@ export async function fetchUsersDataAction(
       users: [],
       metrics: {
         totalAccounts: 0,
+        activeCount: 0,
         onlineCount: 0,
         adminCount: 0,
-        pendingCount: 0,
         deactivatedCount: 0,
       },
       error: err.message,
@@ -292,7 +295,7 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
       (targetUser.role?.toLowerCase() === 'administrator' ||
         targetUser.role?.toLowerCase() === 'admin')
     ) {
-      if (['deactivated', 'inactive', 'rejected'].includes(newStatus.toLowerCase())) {
+      if (['deactivated', 'inactive'].includes(newStatus.toLowerCase())) {
         return { error: 'Administrator accounts cannot be deactivated.' };
       }
     }
@@ -315,7 +318,7 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
         .single();
 
       if (settingError) {
-        console.error('Error creating user settings on approval:', settingError);
+        console.error('Error creating user settings on activation:', settingError);
       } else if (newSetting) {
         updatePayload.SettingID = newSetting.SettingID;
       }
@@ -331,23 +334,6 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
     return { success: true };
   } catch (err: any) {
     console.error('Error updating status:', err);
-    return { error: err.message };
-  }
-}
-
-export async function deleteUserAction(accId: any) {
-  if (!accId) {
-    return { error: 'Invalid account ID (undefined)' };
-  }
-
-  try {
-    const { error } = await supabase.from('UserAcc').delete().eq('AccID', accId);
-
-    if (error) throw error;
-    revalidatePath('/dashboard/user-roles');
-    return { success: true };
-  } catch (err: any) {
-    console.error('Error deleting user:', err);
     return { error: err.message };
   }
 }

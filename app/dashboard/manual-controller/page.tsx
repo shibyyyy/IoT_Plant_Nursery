@@ -115,7 +115,6 @@ export default function ManualControllerPage() {
   const [pumpState, setPumpState] = useState(false);
   const [pumpTimer, setPumpTimer] = useState(30);
   const [shadeState, setShadeState] = useState(false);
-  const [powerState, setPowerState] = useState(false);
 
   const [selectedParameter, setSelectedParameter] = useState<ParameterKey>(DEFAULT_PARAMETER);
   const [selectedTimeline, setSelectedTimeline] = useState<TimelineKey>(DEFAULT_TIMELINE);
@@ -172,13 +171,6 @@ export default function ManualControllerPage() {
     await logCareActivityAction(`Water pump timer adjusted to ${nextTimer} seconds`);
   };
 
-  const handleTogglePower = async () => {
-    if (!isManualControl || isLockedByOther) return;
-    const newState = !powerState;
-    setPowerState(newState);
-    await logCareActivityAction(`Main Power Switch turned ${newState ? 'ON' : 'OFF'}`);
-  };
-
   const handleToggleShade = async () => {
     if (!isManualControl || isLockedByOther) return;
     const newState = !shadeState;
@@ -201,7 +193,6 @@ export default function ManualControllerPage() {
     if (!newState) {
       setPumpState(false);
       setShadeState(false);
-      setPowerState(false);
     }
     await syncGlobalManualState();
   };
@@ -431,7 +422,7 @@ export default function ManualControllerPage() {
         </div>
       </div>
 
-      {/* Equipment Controls */}
+      {/* Equipment Controls (2-column actuator grid) */}
       <div
         className={`transition-opacity duration-300 ${
           !isManualControl || isLockedByOther ? 'opacity-50 pointer-events-none select-none' : ''
@@ -440,7 +431,8 @@ export default function ManualControllerPage() {
         <h2 className="text-base sm:text-lg font-extrabold text-gray-900 mb-4">
           Equipment controls
         </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+          {/* Water Pump Card */}
           <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between h-40 sm:h-44 transition-shadow hover:shadow-md">
             <div className="flex justify-between items-start">
               <span className="font-bold text-gray-900 text-base sm:text-lg">Water pump</span>
@@ -494,40 +486,7 @@ export default function ManualControllerPage() {
             </div>
           </div>
 
-          <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between h-40 sm:h-44 transition-shadow hover:shadow-md">
-            <div className="flex justify-between items-start">
-              <span className="font-bold text-gray-900 text-base sm:text-lg">Power Switch</span>
-              <div className="flex items-center space-x-2 bg-gray-50 border border-gray-100 px-2.5 py-1.5 rounded-lg">
-                <span className="text-[10px] sm:text-xs font-bold text-gray-800 flex items-center uppercase tracking-wide">
-                  {powerState ? (
-                    <span className="w-2 h-2 rounded-full bg-green-500 mr-1.5"></span>
-                  ) : (
-                    <span className="w-2 h-2 rounded-full bg-gray-400 mr-1.5"></span>
-                  )}
-                  {powerState ? 'ON' : 'OFF'}
-                </span>
-                <div className="h-4 w-px bg-gray-200 mx-1"></div>
-                <button
-                  onClick={handleTogglePower}
-                  disabled={!isManualControl || isLockedByOther}
-                  className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${
-                    powerState ? 'bg-green-500' : 'bg-gray-200'
-                  }`}
-                >
-                  <div
-                    className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
-                      powerState ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex justify-between items-end mt-auto">
-              <span className="text-xs sm:text-sm font-medium text-gray-500">Main System Power</span>
-            </div>
-          </div>
-
+          {/* Sun Shade Card */}
           <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between h-40 sm:h-44 transition-shadow hover:shadow-md">
             <div className="flex justify-between items-start">
               <span className="font-bold text-gray-900 text-base sm:text-lg">Sun shade</span>
