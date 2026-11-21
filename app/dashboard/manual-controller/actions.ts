@@ -5,26 +5,29 @@ import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 
+const MANUAL_LOCK_TIMEOUT_SECONDS = 10;
+const MAX_ACTIVITY_DESC_LENGTH = 200;
+
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    '';
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Missing Supabase server configuration.');
+  }
   return createClient(supabaseUrl, supabaseKey);
 };
 
 async function getLoggedInAccID(): Promise<number | null> {
   try {
     const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
     if (!sessionUsername) return null;
 
     const supabase = getSupabase();
     const { data, error } = await supabase
       .from('UserAcc')
       .select('AccID')
-      .eq('username', sessionUsername)
+      .ilike('username', sessionUsername)
       .maybeSingle();
 
     if (error || !data) return null;
@@ -40,52 +43,74 @@ export async function getGlobalManualStateAction() {
     const supabase = getSupabase();
     const currentAccID = await getLoggedInAccID();
 
-    const { data, error } = await supabase
+    const { data: activeHolders, error } = await supabase
       .from('UserAcc')
       .select('AccID, username, is_global_manual, manual_updated_at')
       .eq('is_global_manual', true)
-      .maybeSingle();
+      .order('manual_updated_at', { ascending: false });
 
     if (error) throw error;
 
-    if (data && data.manual_updated_at) {
-      const lastUpdated = new Date(data.manual_updated_at).getTime();
-      const now = new Date().getTime();
-      const elapsedSeconds = (now - lastUpdated) / 1000;
+    const holders = Array.isArray(activeHolders) ? activeHolders : [];
+    if (holders.length === 0) {
+      return {
+        success: true,
+        isManualActive: false,
+        holderAccID: null,
+        holderUsername: null,
+        currentAccID,
+      };
+    }
 
-      // 10-second idle timeout expiration check
-      if (elapsedSeconds > 10) {
-        await supabase
-          .from('UserAcc')
-          .update({ is_global_manual: false, manual_updated_at: null })
-          .eq('AccID', data.AccID);
+    const primary = holders[0];
+    const nowMs = Date.now();
+    const lastUpdatedMs = primary.manual_updated_at
+      ? new Date(primary.manual_updated_at).getTime()
+      : 0;
+    const elapsedSeconds = (nowMs - lastUpdatedMs) / 1000;
 
-        const timeoutDesc =
-          'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
-        const nowIso = new Date().toISOString();
+    // 10-second idle timeout expiration check
+    if (!lastUpdatedMs || elapsedSeconds > MANUAL_LOCK_TIMEOUT_SECONDS) {
+      const holderIds = holders.map((h) => h.AccID);
+      await supabase
+        .from('UserAcc')
+        .update({ is_global_manual: false, manual_updated_at: null })
+        .in('AccID', holderIds);
 
-        await supabase
-          .from('CareAct')
-          .insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
-        await supabase
-          .from('Audit')
-          .insert([{ desc: timeoutDesc, AccID: data.AccID, created_at: nowIso }]);
+      const timeoutDesc =
+        'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
+      const nowIso = new Date(nowMs).toISOString();
 
-        return {
-          success: true,
-          isManualActive: false,
-          holderAccID: null,
-          holderUsername: null,
-          currentAccID,
-        };
-      }
+      await supabase
+        .from('CareAct')
+        .insert([{ desc: timeoutDesc, AccID: primary.AccID, created_at: nowIso }]);
+      await supabase
+        .from('Audit')
+        .insert([{ desc: timeoutDesc, AccID: primary.AccID, created_at: nowIso }]);
+
+      return {
+        success: true,
+        isManualActive: false,
+        holderAccID: null,
+        holderUsername: null,
+        currentAccID,
+      };
+    }
+
+    // Clean up any duplicate lock rows if multiple were ever set
+    if (holders.length > 1) {
+      const duplicateIds = holders.slice(1).map((h) => h.AccID);
+      await supabase
+        .from('UserAcc')
+        .update({ is_global_manual: false, manual_updated_at: null })
+        .in('AccID', duplicateIds);
     }
 
     return {
       success: true,
-      isManualActive: !!data,
-      holderAccID: data ? data.AccID : null,
-      holderUsername: data ? data.username : null,
+      isManualActive: true,
+      holderAccID: primary.AccID,
+      holderUsername: primary.username,
       currentAccID,
     };
   } catch (err: any) {
@@ -106,35 +131,55 @@ export async function handleModeToggleAction(isManual: boolean) {
     if (!accID) return { success: false, error: 'Not authenticated' };
 
     const supabase = getSupabase();
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     if (isManual) {
-      const { data: existingHolder } = await supabase
+      const { data: activeHolders, error: holderError } = await supabase
         .from('UserAcc')
         .select('AccID, username, manual_updated_at')
         .eq('is_global_manual', true)
-        .maybeSingle();
+        .order('manual_updated_at', { ascending: false });
 
-      if (existingHolder && existingHolder.AccID !== accID) {
-        const elapsed =
-          (new Date().getTime() - new Date(existingHolder.manual_updated_at || 0).getTime()) / 1000;
-        if (elapsed <= 10) {
-          return {
-            success: false,
-            error: `Manual override is currently active and locked by '${existingHolder.username}'.`,
-          };
-        }
+      if (holderError) throw holderError;
+
+      const otherActiveHolder = (activeHolders || []).find((holder) => {
+        if (holder.AccID === accID) return false;
+        const updatedMs = holder.manual_updated_at
+          ? new Date(holder.manual_updated_at).getTime()
+          : 0;
+        return updatedMs > 0 && (nowMs - updatedMs) / 1000 <= MANUAL_LOCK_TIMEOUT_SECONDS;
+      });
+
+      if (otherActiveHolder) {
+        return {
+          success: false,
+          lockedByOther: true,
+          holderUsername: otherActiveHolder.username,
+          error: `Manual override is currently active and locked by '${otherActiveHolder.username}'.`,
+        };
       }
 
-      await supabase
-        .from('UserAcc')
-        .update({ is_global_manual: true, manual_updated_at: nowIso })
-        .eq('AccID', accID);
-    } else {
+      // Release any expired/stale locks on other accounts before taking lock
       await supabase
         .from('UserAcc')
         .update({ is_global_manual: false, manual_updated_at: null })
+        .neq('AccID', accID)
+        .eq('is_global_manual', true);
+
+      const { error: lockError } = await supabase
+        .from('UserAcc')
+        .update({ is_global_manual: true, manual_updated_at: nowIso })
         .eq('AccID', accID);
+
+      if (lockError) throw lockError;
+    } else {
+      const { error: releaseError } = await supabase
+        .from('UserAcc')
+        .update({ is_global_manual: false, manual_updated_at: null })
+        .eq('AccID', accID);
+
+      if (releaseError) throw releaseError;
     }
 
     const description = isManual
@@ -148,7 +193,7 @@ export async function handleModeToggleAction(isManual: boolean) {
     return { success: true };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);
-    return { success: false, error: err.message };
+    return { success: false, error: err?.message || 'Failed to toggle control mode.' };
   }
 }
 
@@ -156,6 +201,11 @@ export async function logCareActivityAction(description: string) {
   try {
     const accID = await getLoggedInAccID();
     if (!accID) return { success: false, error: 'Not authenticated' };
+
+    const cleanDesc = typeof description === 'string' ? description.trim() : '';
+    if (!cleanDesc || cleanDesc.length > MAX_ACTIVITY_DESC_LENGTH) {
+      return { success: false, error: 'Invalid activity description.' };
+    }
 
     const supabase = getSupabase();
     const nowIso = new Date().toISOString();
@@ -166,13 +216,13 @@ export async function logCareActivityAction(description: string) {
       .eq('AccID', accID)
       .eq('is_global_manual', true);
 
-    await supabase.from('CareAct').insert([{ desc: description, AccID: accID, created_at: nowIso }]);
-    await supabase.from('Audit').insert([{ desc: description, AccID: accID, created_at: nowIso }]);
+    await supabase.from('CareAct').insert([{ desc: cleanDesc, AccID: accID, created_at: nowIso }]);
+    await supabase.from('Audit').insert([{ desc: cleanDesc, AccID: accID, created_at: nowIso }]);
 
     return { success: true };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);
-    return { success: false, error: err };
+    return { success: false, error: err?.message || 'Failed to log care activity.' };
   }
 }
 
@@ -190,7 +240,7 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
 
     const { data, error } = await supabase
       .from('EnvParam')
-      .select('*')
+      .select('created_at, temperature, soil, rain, water_lvl')
       .gte('created_at', timeAgoIso)
       .order('created_at', { ascending: false })
       .limit(50);
@@ -201,36 +251,38 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
 
     const envData = data.reverse();
 
-    const chartHistory = envData.map((record) => {
+    const chartHistory = envData.map((record: any) => {
       const date = new Date(record.created_at);
       let val = 0;
 
       switch (selectedParameter) {
         case 'Temperature':
-          val = record.temperature ?? record.temp ?? record.Temp ?? 0;
+          val = record.temperature ?? 0;
           break;
         case 'Soil Moisture':
-          val = record.soil ?? record.soil_moisture ?? record.soilMoisture ?? 0;
+          val = record.soil ?? 0;
           break;
         case 'Rain Detection':
-          val = record.rain ?? record.rain_detection ?? record.rainDetection ?? 0;
+          val = record.rain ?? 0;
           break;
         case 'Water Reservoir':
-          val = record.water_lvl ?? record.water_level ?? record.water_reservoir ?? 0;
+          val = record.water_lvl ?? 0;
           break;
       }
 
       return {
         time:
           selectedTimeline === '15m'
-            ? date.toLocaleTimeString([], {
+            ? date.toLocaleTimeString('en-US', {
                 hour: '2-digit',
                 minute: '2-digit',
                 second: '2-digit',
+                hour12: true,
               })
-            : date.toLocaleTimeString([], {
+            : date.toLocaleTimeString('en-US', {
                 hour: '2-digit',
                 minute: '2-digit',
+                hour12: true,
               }),
         value: val,
       };

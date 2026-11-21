@@ -1,7 +1,7 @@
 // app/dashboard/notifications/page.tsx
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   fetchNotificationsAction,
   markNotificationAsReadAction,
@@ -16,6 +16,15 @@ interface NotificationItem {
   isRead: boolean;
 }
 
+function toLocalDateKey(rawDate: string): string | null {
+  const dateObj = new Date(rawDate);
+  if (isNaN(dateObj.getTime())) return null;
+  const year = dateObj.getFullYear();
+  const month = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const day = String(dateObj.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export default function NotificationsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDate, setSelectedDate] = useState('');
@@ -27,21 +36,29 @@ export default function NotificationsPage() {
   const [isClearing, setIsClearing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const isClearingRef = useRef(false);
+  const pendingReadIdsRef = useRef<Set<number>>(new Set());
 
   // Pagination state (5 items per page)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
-  useEffect(() => {
-    async function loadData() {
-      if (isClearingRef.current) return;
-      const res = await fetchNotificationsAction();
-      if (!isClearingRef.current && res.notifications) {
-        setNotifications(res.notifications);
-      }
-      setIsLoading(false);
-    }
+  const loadData = useCallback(async () => {
+    if (isClearingRef.current) return;
+    const res = await fetchNotificationsAction();
+    if (isClearingRef.current) return;
 
+    if (res.notifications) {
+      const pendingIds = pendingReadIdsRef.current;
+      setNotifications(
+        res.notifications.map((item: NotificationItem) =>
+          pendingIds.has(item.NotifID) ? { ...item, isRead: true } : item
+        )
+      );
+    }
+    setIsLoading(false);
+  }, []);
+
+  useEffect(() => {
     loadData();
 
     // Polling interval set to 10 seconds for stability
@@ -50,7 +67,7 @@ export default function NotificationsPage() {
     }, 10000);
 
     return () => clearInterval(intervalId);
-  }, []);
+  }, [loadData]);
 
   // Reset to page 1 whenever filters change
   useEffect(() => {
@@ -72,16 +89,31 @@ export default function NotificationsPage() {
   }, [isClearModalOpen, isClearing]);
 
   const handleMarkAsRead = async (notifID: number, currentIsRead: boolean) => {
-    if (currentIsRead) return;
+    if (currentIsRead || pendingReadIdsRef.current.has(notifID)) return;
+
+    pendingReadIdsRef.current.add(notifID);
+    setActionError(null);
 
     // Optimistic UI update
     setNotifications((prev) =>
       prev.map((item) => (item.NotifID === notifID ? { ...item, isRead: true } : item))
     );
 
-    const res = await markNotificationAsReadAction(notifID);
-    if (res.error) {
-      console.error(res.error);
+    try {
+      const res = await markNotificationAsReadAction(notifID);
+      if (res.error) {
+        setActionError(res.error);
+        setNotifications((prev) =>
+          prev.map((item) => (item.NotifID === notifID ? { ...item, isRead: false } : item))
+        );
+      }
+    } catch {
+      setActionError('Failed to update notification status.');
+      setNotifications((prev) =>
+        prev.map((item) => (item.NotifID === notifID ? { ...item, isRead: false } : item))
+      );
+    } finally {
+      pendingReadIdsRef.current.delete(notifID);
     }
   };
 
@@ -92,21 +124,26 @@ export default function NotificationsPage() {
     isClearingRef.current = true;
     setActionError(null);
 
-    const res = await clearAllNotificationsAction();
+    try {
+      const res = await clearAllNotificationsAction();
 
-    if (res.error) {
-      setActionError(res.error);
+      if (res.error) {
+        setActionError(res.error);
+        setIsClearModalOpen(false);
+        return;
+      }
+
+      pendingReadIdsRef.current.clear();
+      setNotifications([]);
+      setCurrentPage(1);
+      setIsClearModalOpen(false);
+    } catch {
+      setActionError('An unexpected error occurred while clearing notifications.');
+      setIsClearModalOpen(false);
+    } finally {
       setIsClearing(false);
       isClearingRef.current = false;
-      setIsClearModalOpen(false);
-      return;
     }
-
-    setNotifications([]);
-    setCurrentPage(1);
-    setIsClearing(false);
-    isClearingRef.current = false;
-    setIsClearModalOpen(false);
   };
 
   const sortedNotifications = [...notifications].sort((a, b) => {
@@ -117,23 +154,25 @@ export default function NotificationsPage() {
   });
 
   const filteredNotifications = sortedNotifications.filter((item) => {
+    const normalizedQuery = searchQuery.trim().toLowerCase();
     const matchesSearch =
-      (item.desc && item.desc.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      String(item.NotifID).includes(searchQuery);
+      !normalizedQuery ||
+      (item.desc && item.desc.toLowerCase().includes(normalizedQuery)) ||
+      String(item.NotifID).includes(normalizedQuery);
 
     if (!matchesSearch) return false;
 
     if (selectedDate) {
-      const itemDateOnly = new Date(item.created_at).toISOString().split('T')[0];
-      return itemDateOnly === selectedDate;
+      return toLocalDateKey(item.created_at) === selectedDate;
     }
 
     return true;
   });
 
-  // Pagination calculations
+  // Pagination calculations with out-of-bounds clamping
   const totalPages = Math.ceil(filteredNotifications.length / itemsPerPage) || 1;
-  const startIndex = (currentPage - 1) * itemsPerPage;
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * itemsPerPage;
   const currentNotifications = filteredNotifications.slice(startIndex, startIndex + itemsPerPage);
 
   return (
@@ -148,7 +187,7 @@ export default function NotificationsPage() {
           </p>
         </div>
 
-        {/* Error feedback banner if deletion fails */}
+        {/* Error feedback banner if an action fails */}
         {actionError && (
           <div className="bg-red-50 border border-red-200 text-red-700 text-xs sm:text-sm font-medium px-4 py-3 rounded-xl flex items-center justify-between">
             <span>{actionError}</span>
@@ -319,10 +358,10 @@ export default function NotificationsPage() {
           </p>
           <div className="flex items-center space-x-2">
             <button
-              onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-              disabled={currentPage === 1}
+              onClick={() => setCurrentPage((prev) => Math.max(Math.min(prev, totalPages) - 1, 1))}
+              disabled={safePage === 1}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === 1
+                safePage === 1
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}
@@ -330,13 +369,15 @@ export default function NotificationsPage() {
               Previous
             </button>
             <span className="text-xs font-bold text-gray-700 px-2">
-              Page {currentPage} of {totalPages}
+              Page {safePage} of {totalPages}
             </span>
             <button
-              onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-              disabled={currentPage === totalPages}
+              onClick={() =>
+                setCurrentPage((prev) => Math.min(Math.min(prev, totalPages) + 1, totalPages))
+              }
+              disabled={safePage === totalPages}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === totalPages
+                safePage === totalPages
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}

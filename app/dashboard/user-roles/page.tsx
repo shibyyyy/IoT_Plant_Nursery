@@ -1,7 +1,7 @@
 // app/dashboard/user-roles/page.tsx
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   fetchUsersDataAction,
@@ -17,19 +17,27 @@ export default function UserRolesPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('All roles');
   const [statusFilter, setStatusFilter] = useState('All statuses');
+  const [pageNotice, setPageNotice] = useState<{ type: 'error' | 'success'; text: string } | null>(
+    null
+  );
 
   // Pagination state (5 items per page)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
   // State for the custom confirmation modal
-  const [pendingPromotion, setPendingPromotion] = useState<{ accId: any; newRole: string } | null>(null);
+  const [pendingPromotion, setPendingPromotion] = useState<{ accId: any; newRole: string } | null>(
+    null
+  );
 
   // State for Add User modal
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
   const [newUserEmail, setNewUserEmail] = useState('');
   const [isAddingUser, setIsAddingUser] = useState(false);
-  const [addUserFeedback, setAddUserFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [addUserFeedback, setAddUserFeedback] = useState<{
+    type: 'error' | 'success';
+    text: string;
+  } | null>(null);
 
   const [metrics, setMetrics] = useState({
     totalAccounts: 0,
@@ -39,9 +47,11 @@ export default function UserRolesPage() {
     deactivatedCount: 0,
   });
 
+  const isMutatingRef = useRef(false);
+
   const loadData = useCallback(async () => {
     const res = await fetchUsersDataAction(searchQuery, roleFilter, statusFilter);
-    if (res.success) {
+    if (res.success && !isMutatingRef.current) {
       setUsers(res.users);
       setMetrics(res.metrics);
     }
@@ -95,22 +105,26 @@ export default function UserRolesPage() {
     }
 
     setIsAddingUser(true);
-    const res = await addUserAction(trimmedEmail);
-    setIsAddingUser(false);
-
-    if (res.error) {
-      setAddUserFeedback({ type: 'error', text: res.error });
-    } else {
-      setAddUserFeedback({
-        type: 'success',
-        text: res.message || 'User added and credentials sent!',
-      });
-      setNewUserEmail('');
-      loadData();
-      setTimeout(() => {
-        setIsAddUserOpen(false);
-        setAddUserFeedback(null);
-      }, 1500);
+    isMutatingRef.current = true;
+    try {
+      const res = await addUserAction(trimmedEmail);
+      if (res.error) {
+        setAddUserFeedback({ type: 'error', text: res.error });
+      } else {
+        setAddUserFeedback({
+          type: 'success',
+          text: res.message || 'User added and credentials sent!',
+        });
+        setNewUserEmail('');
+        await loadData();
+        setTimeout(() => {
+          setIsAddUserOpen(false);
+          setAddUserFeedback(null);
+        }, 1500);
+      }
+    } finally {
+      setIsAddingUser(false);
+      isMutatingRef.current = false;
     }
   };
 
@@ -125,30 +139,44 @@ export default function UserRolesPage() {
 
   const executeRoleChange = async (accId: any, newRole: string) => {
     setPendingPromotion(null);
-    const res = await updateUserRoleAction(accId, newRole);
-    if (!res.error) {
-      if (
-        res.demoted &&
-        (newRole.toLowerCase() === 'administrator' || newRole.toLowerCase() === 'admin')
-      ) {
-        alert(
-          'You promoted another user to Administrator. You have been demoted to Staff and logged out.'
-        );
-        router.push('/');
-        return;
+    setPageNotice(null);
+    isMutatingRef.current = true;
+
+    try {
+      const res = await updateUserRoleAction(accId, newRole);
+      if (!res.error) {
+        if (res.demoted) {
+          setPageNotice({
+            type: 'success',
+            text: 'You promoted another user to Administrator. You have been demoted to Staff and logged out.',
+          });
+          router.push('/');
+          return;
+        }
+        setPageNotice({ type: 'success', text: `Role updated to ${newRole}.` });
+        await loadData();
+      } else {
+        setPageNotice({ type: 'error', text: `Failed to update role: ${res.error}` });
       }
-      loadData();
-    } else {
-      alert(`Failed to update role: ${res.error}`);
+    } finally {
+      isMutatingRef.current = false;
     }
   };
 
   const handleStatusChange = async (accId: any, targetStatus: string) => {
-    const res = await updateUserStatusAction(accId, targetStatus);
-    if (!res.error) {
-      loadData();
-    } else {
-      alert(`Failed to update status: ${res.error}`);
+    setPageNotice(null);
+    isMutatingRef.current = true;
+
+    try {
+      const res = await updateUserStatusAction(accId, targetStatus);
+      if (!res.error) {
+        setPageNotice({ type: 'success', text: `Account status updated to ${targetStatus}.` });
+        await loadData();
+      } else {
+        setPageNotice({ type: 'error', text: `Failed to update status: ${res.error}` });
+      }
+    } finally {
+      isMutatingRef.current = false;
     }
   };
 
@@ -159,9 +187,10 @@ export default function UserRolesPage() {
     .replace(/@gmail\.com$/i, '')
     .split('@')[0];
 
-  // Pagination slice calculations
+  // Pagination slice calculations with safe clamping
   const totalPages = Math.ceil(users.length / itemsPerPage) || 1;
-  const startIndex = (currentPage - 1) * itemsPerPage;
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * itemsPerPage;
   const currentUsers = users.slice(startIndex, startIndex + itemsPerPage);
 
   return (
@@ -198,6 +227,25 @@ export default function UserRolesPage() {
             <span>Add User</span>
           </button>
         </div>
+
+        {pageNotice && (
+          <div
+            className={`px-4 py-3 rounded-xl text-xs sm:text-sm font-medium border flex items-center justify-between ${
+              pageNotice.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+            }`}
+          >
+            <span>{pageNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setPageNotice(null)}
+              className="font-bold ml-4 cursor-pointer opacity-75 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Account Summary Cards: Total, Online, Deactivated */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -429,10 +477,10 @@ export default function UserRolesPage() {
           </p>
           <div className="flex items-center space-x-2">
             <button
-              onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-              disabled={currentPage === 1}
+              onClick={() => setCurrentPage((prev) => Math.max(Math.min(prev, totalPages) - 1, 1))}
+              disabled={safePage === 1}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === 1
+                safePage === 1
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}
@@ -440,13 +488,15 @@ export default function UserRolesPage() {
               Previous
             </button>
             <span className="text-xs font-bold text-gray-700 px-2">
-              Page {currentPage} of {totalPages}
+              Page {safePage} of {totalPages}
             </span>
             <button
-              onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-              disabled={currentPage === totalPages}
+              onClick={() =>
+                setCurrentPage((prev) => Math.min(Math.min(prev, totalPages) + 1, totalPages))
+              }
+              disabled={safePage === totalPages}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === totalPages
+                safePage === totalPages
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}
@@ -491,7 +541,13 @@ export default function UserRolesPage() {
                 disabled={isAddingUser}
                 className="text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
               >
-                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <svg
+                  className="w-5 h-5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
                   <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>

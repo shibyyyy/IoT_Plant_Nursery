@@ -3,47 +3,58 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
+import { revalidatePath } from 'next/cache';
 
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Missing Supabase server configuration.');
+  }
   return createClient(supabaseUrl, supabaseKey);
 };
 
-export async function fetchNotificationsAction() {
+async function getLoggedInAccount(): Promise<{ AccID: number; username: string } | null> {
   try {
     const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
+    if (!sessionUsername) return null;
 
-    if (!sessionUsername) {
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('UserAcc')
+      .select('AccID, username')
+      .ilike('username', sessionUsername)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return { AccID: data.AccID, username: data.username };
+  } catch (err) {
+    console.error('Error resolving session account:', err);
+    return null;
+  }
+}
+
+export async function fetchNotificationsAction() {
+  try {
+    const account = await getLoggedInAccount();
+    if (!account) {
       return { error: 'Not authenticated', notifications: [] };
     }
 
     const supabase = getSupabase();
-
-    // 1. Get AccID strictly for the logged-in user session cookie
-    const { data: userData, error: userError } = await supabase
-      .from('UserAcc')
-      .select('AccID')
-      .eq('username', sessionUsername)
-      .maybeSingle();
-
-    if (userError || !userData) {
-      return { error: 'User account not found', notifications: [] };
-    }
-
-    // 2. Query notifications strictly filtered by the current user's AccID
-    const { data: notifData, error: notifError } = await supabase
+    const { data, error } = await supabase
       .from('Notification')
-      .select('*')
-      .eq('AccID', userData.AccID)
+      .select('NotifID, created_at, desc, AccID, isRead')
+      .eq('AccID', account.AccID)
       .order('created_at', { ascending: false });
 
-    if (notifError || !notifData) {
-      return { error: 'Failed to fetch notifications', notifications: [] };
+    if (error) {
+      console.error('Error fetching notifications:', error);
+      return { error: 'Failed to fetch notifications.', notifications: [] };
     }
 
-    return { success: true, notifications: notifData };
+    return { notifications: data || [] };
   } catch (err) {
     console.error('Unexpected error fetching notifications:', err);
     return { error: 'An unexpected error occurred.', notifications: [] };
@@ -52,56 +63,73 @@ export async function fetchNotificationsAction() {
 
 export async function markNotificationAsReadAction(notifID: number) {
   try {
-    const supabase = getSupabase();
-    const { error } = await supabase
-      .from('Notification')
-      .update({ isRead: true })
-      .eq('NotifID', notifID);
-
-    if (error) {
-      return { error: 'Failed to mark notification as read.' };
+    const account = await getLoggedInAccount();
+    if (!account) {
+      return { error: 'Not authenticated' };
     }
 
+    if (typeof notifID !== 'number' || !Number.isInteger(notifID) || notifID <= 0) {
+      return { error: 'Invalid notification ID.' };
+    }
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('Notification')
+      .update({ isRead: true })
+      .eq('NotifID', notifID)
+      .eq('AccID', account.AccID)
+      .select('NotifID');
+
+    if (error) {
+      console.error('Error marking notification as read:', error);
+      return { error: 'Failed to update notification status.' };
+    }
+
+    if (!data || data.length === 0) {
+      return { error: 'Notification not found.' };
+    }
+
+    revalidatePath('/dashboard/notifications');
     return { success: true };
   } catch (err) {
-    console.error('Unexpected error updating notification:', err);
+    console.error('Unexpected error marking notification as read:', err);
     return { error: 'An unexpected error occurred.' };
   }
 }
 
 export async function clearAllNotificationsAction() {
   try {
-    const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value;
-
-    if (!sessionUsername) {
+    const account = await getLoggedInAccount();
+    if (!account) {
       return { error: 'Not authenticated' };
     }
 
     const supabase = getSupabase();
-
-    // 1. Resolve AccID for the logged-in user session
-    const { data: userData, error: userError } = await supabase
-      .from('UserAcc')
-      .select('AccID')
-      .eq('username', sessionUsername)
-      .maybeSingle();
-
-    if (userError || !userData) {
-      return { error: 'User account not found' };
-    }
-
-    // 2. Delete all notifications belonging strictly to this user's AccID
-    const { error: deleteError } = await supabase
+    const { data: deletedRows, error } = await supabase
       .from('Notification')
       .delete()
-      .eq('AccID', userData.AccID);
+      .eq('AccID', account.AccID)
+      .select('NotifID');
 
-    if (deleteError) {
-      console.error('Error clearing notifications:', deleteError);
+    if (error) {
+      console.error('Error clearing notifications:', error);
       return { error: 'Failed to clear notifications.' };
     }
 
+    const clearedCount = Array.isArray(deletedRows) ? deletedRows.length : 0;
+    if (clearedCount > 0) {
+      await supabase.from('Audit').insert([
+        {
+          desc: `User '${account.username}' cleared ${clearedCount} notification${
+            clearedCount === 1 ? '' : 's'
+          }`,
+          AccID: account.AccID,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
+
+    revalidatePath('/dashboard/notifications');
     return { success: true };
   } catch (err) {
     console.error('Unexpected error clearing notifications:', err);

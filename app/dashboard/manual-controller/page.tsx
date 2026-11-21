@@ -111,6 +111,8 @@ export default function ManualControllerPage() {
   const [isManualControl, setIsManualControl] = useState(false);
   const [isLockedByOther, setIsLockedByOther] = useState(false);
   const [lockHolderName, setLockHolderName] = useState<string | null>(null);
+  const [modeNotice, setModeNotice] = useState<string | null>(null);
+  const [isTogglingMode, setIsTogglingMode] = useState(false);
 
   const [pumpState, setPumpState] = useState(false);
   const [pumpTimer, setPumpTimer] = useState(30);
@@ -125,25 +127,36 @@ export default function ManualControllerPage() {
   const isFiltered =
     selectedParameter !== DEFAULT_PARAMETER || selectedTimeline !== DEFAULT_TIMELINE;
 
+  const resetEquipmentUi = useCallback(() => {
+    setPumpState(false);
+    setShadeState(false);
+  }, []);
+
   const syncGlobalManualState = useCallback(async () => {
     const res = await getGlobalManualStateAction();
     if (res.success) {
       if (res.isManualActive) {
-        if (res.holderAccID === res.currentAccID) {
+        if (res.holderAccID && res.currentAccID && res.holderAccID === res.currentAccID) {
           setIsManualControl(true);
           setIsLockedByOther(false);
+          setLockHolderName(null);
+          setModeNotice(null);
         } else {
           setIsManualControl(false);
           setIsLockedByOther(true);
           setLockHolderName(res.holderUsername || 'Another user');
+          resetEquipmentUi();
         }
       } else {
-        setIsManualControl(false);
+        setIsManualControl((prev) => {
+          if (prev) resetEquipmentUi();
+          return false;
+        });
         setIsLockedByOther(false);
         setLockHolderName(null);
       }
     }
-  }, []);
+  }, [resetEquipmentUi]);
 
   useEffect(() => {
     setIsMounted(true);
@@ -160,7 +173,11 @@ export default function ManualControllerPage() {
     if (!isManualControl || isLockedByOther) return;
     const newState = !pumpState;
     setPumpState(newState);
-    await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
+    const res = await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
+    if (!res.success && res.error === 'Not authenticated') {
+      setIsManualControl(false);
+      resetEquipmentUi();
+    }
   };
 
   const handleAdjustTimer = async (amount: number) => {
@@ -175,24 +192,32 @@ export default function ManualControllerPage() {
     if (!isManualControl || isLockedByOther) return;
     const newState = !shadeState;
     setShadeState(newState);
-    await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`);
+    const res = await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`);
+    if (!res.success && res.error === 'Not authenticated') {
+      setIsManualControl(false);
+      resetEquipmentUi();
+    }
   };
 
   const handleToggleMode = async () => {
-    if (isLockedByOther) return;
+    if (isLockedByOther || isTogglingMode) return;
+
+    setIsTogglingMode(true);
+    setModeNotice(null);
 
     const newState = !isManualControl;
     const res = await handleModeToggleAction(newState);
+    setIsTogglingMode(false);
 
     if (!res.success) {
-      alert(res.error);
+      setModeNotice(res.error || 'Unable to switch control mode.');
+      await syncGlobalManualState();
       return;
     }
 
     setIsManualControl(newState);
     if (!newState) {
-      setPumpState(false);
-      setShadeState(false);
+      resetEquipmentUi();
     }
     await syncGlobalManualState();
   };
@@ -375,51 +400,67 @@ export default function ManualControllerPage() {
       </div>
 
       {/* Mode Banner */}
-      <div className="bg-[#f2f8eb] border border-[#dcedc8] rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shadow-sm">
-        <div className="flex items-center space-x-3">
-          <svg
-            className="w-5 h-5 text-green-700 shrink-0"
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke="currentColor"
-            strokeWidth={2}
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"
-            />
-          </svg>
-          <span className="font-bold text-xs sm:text-sm text-gray-800">
-            {isLockedByOther
-              ? `${lockHolderName} is currently in manual control. Manual controls disabled.`
-              : isManualControl
-              ? "You're in manual control"
-              : "You're in automatic mode (Controls Disabled)"}
-          </span>
-        </div>
-        <div className="flex items-center justify-between sm:justify-end space-x-3 border-t sm:border-t-0 pt-2 sm:pt-0 border-green-200">
-          <span className="text-[10px] sm:text-xs font-extrabold text-gray-800 uppercase tracking-wider">
-            Automatic - Manual
-          </span>
-          <button
-            onClick={handleToggleMode}
-            disabled={isLockedByOther}
-            className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none shrink-0 cursor-pointer ${
-              isLockedByOther
-                ? 'opacity-50 cursor-not-allowed bg-gray-300'
+      <div className="space-y-2">
+        <div className="bg-[#f2f8eb] border border-[#dcedc8] rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shadow-sm">
+          <div className="flex items-center space-x-3">
+            <svg
+              className="w-5 h-5 text-green-700 shrink-0"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"
+              />
+            </svg>
+            <span className="font-bold text-xs sm:text-sm text-gray-800">
+              {isLockedByOther
+                ? `${lockHolderName} is currently in manual control. Manual controls disabled.`
                 : isManualControl
-                ? 'bg-green-500'
-                : 'bg-gray-300'
-            }`}
-          >
-            <div
-              className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
-                isManualControl ? 'translate-x-5' : 'translate-x-0'
+                ? "You're in manual control"
+                : "You're in automatic mode (Controls Disabled)"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between sm:justify-end space-x-3 border-t sm:border-t-0 pt-2 sm:pt-0 border-green-200">
+            <span className="text-[10px] sm:text-xs font-extrabold text-gray-800 uppercase tracking-wider">
+              Automatic - Manual
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleMode}
+              disabled={isLockedByOther || isTogglingMode}
+              className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none shrink-0 cursor-pointer ${
+                isLockedByOther || isTogglingMode
+                  ? 'opacity-50 cursor-not-allowed bg-gray-300'
+                  : isManualControl
+                  ? 'bg-green-500'
+                  : 'bg-gray-300'
               }`}
-            />
-          </button>
+            >
+              <div
+                className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
+                  isManualControl ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
         </div>
+
+        {modeNotice && (
+          <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between">
+            <span>{modeNotice}</span>
+            <button
+              type="button"
+              onClick={() => setModeNotice(null)}
+              className="text-amber-700 hover:text-amber-950 font-bold ml-3 cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Equipment Controls (2-column actuator grid) */}
@@ -447,6 +488,7 @@ export default function ManualControllerPage() {
                 </span>
                 <div className="h-4 w-px bg-gray-200 mx-1"></div>
                 <button
+                  type="button"
                   onClick={handleTogglePump}
                   disabled={!isManualControl || isLockedByOther}
                   className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${
@@ -466,6 +508,7 @@ export default function ManualControllerPage() {
               <span className="text-xl sm:text-2xl font-extrabold text-gray-900">0.5 L/min</span>
               <div className="flex items-center border border-gray-200 rounded-lg overflow-hidden h-9 sm:h-10 shadow-sm bg-white">
                 <button
+                  type="button"
                   onClick={() => handleAdjustTimer(-5)}
                   disabled={!isManualControl || isLockedByOther}
                   className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer"
@@ -476,6 +519,7 @@ export default function ManualControllerPage() {
                   {pumpTimer} s
                 </span>
                 <button
+                  type="button"
                   onClick={() => handleAdjustTimer(5)}
                   disabled={!isManualControl || isLockedByOther}
                   className="px-3 h-full bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold transition-colors cursor-pointer"
@@ -501,6 +545,7 @@ export default function ManualControllerPage() {
                 </span>
                 <div className="h-4 w-px bg-gray-200 mx-1"></div>
                 <button
+                  type="button"
                   onClick={handleToggleShade}
                   disabled={!isManualControl || isLockedByOther}
                   className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${

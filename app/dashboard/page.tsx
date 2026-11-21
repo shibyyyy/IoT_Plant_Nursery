@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import Image from 'next/image';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -478,9 +479,23 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   onClick={startEditing}
-                  className="flex items-center text-xs font-bold bg-green-100 text-green-700 hover:bg-green-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer"
+                  className="flex items-center gap-1 text-xs font-bold bg-green-100 text-green-700 hover:bg-green-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer"
                 >
-                  ✓ Edit
+                  <svg
+                    aria-hidden="true"
+                    className="w-3.5 h-3.5 shrink-0"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"
+                    />
+                  </svg>
+                  <span>Edit</span>
                 </button>
                 <span className="text-sm text-gray-700 font-mono font-semibold bg-white border border-gray-200 px-2 py-0.5 rounded shadow-sm">
                   {nurseryName}
@@ -572,19 +587,13 @@ export default function DashboardPage() {
 
           <div className="relative z-10 flex items-center justify-between w-full">
             <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
-            <svg
+            <Image
+              src="/assets/temperature.svg"
+              alt=""
+              width={16}
+              height={16}
               className="w-4 h-4 opacity-85 shrink-0"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"
-              />
-            </svg>
+            />
           </div>
           <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(tempText)}`}>
             {tempText}
@@ -620,19 +629,13 @@ export default function DashboardPage() {
 
           <div className="relative z-10 flex items-center justify-between w-full">
             <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
-            <svg
+            <Image
+              src="/assets/soil-moisture.svg"
+              alt=""
+              width={16}
+              height={16}
               className="w-4 h-4 opacity-85 shrink-0"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"
-              />
-            </svg>
+            />
           </div>
           <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(soilText)}`}>
             {soilText}
@@ -693,36 +696,13 @@ export default function DashboardPage() {
 
           <div className="relative z-10 flex items-center justify-between w-full">
             <span className="text-xs font-medium uppercase opacity-95">Rain</span>
-            {isRaining ? (
-              <svg
-                className="w-4 h-4 opacity-85 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9"
-                />
-                <path strokeLinecap="round" strokeLinejoin="round" d="M16 14v6M8 14v6M12 16v6" />
-              </svg>
-            ) : (
-              <svg
-                className="w-4 h-4 opacity-85 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-              >
-                <circle cx="12" cy="12" r="5" />
-                <path
-                  strokeLinecap="round"
-                  d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
-                />
-              </svg>
-            )}
+            <Image
+              src={isRaining ? '/assets/rain.svg' : '/assets/sun.svg'}
+              alt=""
+              width={16}
+              height={16}
+              className="w-4 h-4 opacity-85 shrink-0"
+            />
           </div>
           <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(rainText)}`}>
             {rainText}
@@ -772,20 +752,13 @@ export default function DashboardPage() {
 
           <div className="relative z-10 flex items-center justify-between w-full">
             <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
-            <svg
+            <Image
+              src="/assets/water-tank.svg"
+              alt=""
+              width={16}
+              height={16}
               className="w-4 h-4 opacity-85 shrink-0"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M4 6h16v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zM9 3h6v3H9z"
-              />
-              <path strokeLinecap="round" d="M4 13h16" />
-            </svg>
+            />
           </div>
           <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(waterText)}`}>
             {waterText}

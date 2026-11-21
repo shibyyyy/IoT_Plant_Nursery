@@ -3,18 +3,31 @@
 
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseKey);
+const getSupabase = () => {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Missing Supabase server configuration.');
+  }
+  return createClient(supabaseUrl, supabaseKey);
+};
 
 const roleColors: Record<string, string> = {
-  'admin': 'bg-purple-100 text-purple-700',
-  'staff': 'bg-emerald-100 text-emerald-700',
-  'default': 'bg-gray-100 text-gray-700'
+  admin: 'bg-purple-100 text-purple-700',
+  administrator: 'bg-purple-100 text-purple-700',
+  staff: 'bg-emerald-100 text-emerald-700',
+  default: 'bg-gray-100 text-gray-700',
+};
+
+const normalizeRoleKey = (role: string) => {
+  const lower = role.trim().toLowerCase();
+  return lower === 'administrator' ? 'admin' : lower;
 };
 
 export async function fetchAuditLogsAction() {
   try {
+    const supabase = getSupabase();
+
     // Fetch Audit table and embed UserAcc details including 'profile'
     const { data: auditData, error: auditError } = await supabase
       .from('Audit')
@@ -40,46 +53,61 @@ export async function fetchAuditLogsAction() {
     const formattedLogs = auditData.map((log: any) => {
       const dateObj = new Date(log.created_at);
       const timeStr = isNaN(dateObj.getTime())
-        ? log.created_at
-        : dateObj.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) +
+        ? String(log.created_at || '')
+        : dateObj.toLocaleDateString('en-US', {
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+          }) +
           ' · ' +
           dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-      const username = log.UserAcc?.username || `User ID: ${log.AccID || 'Unknown'}`;
+      const username = log.UserAcc?.username || `User ID: ${log.AccID ?? 'Unknown'}`;
       const email = log.UserAcc?.email || 'N/A';
       const role = log.UserAcc?.role || 'User';
-      const profile = log.UserAcc?.profile || null; // <--- profile image data or URL
-      
-      const initials = username
+      const profile = log.UserAcc?.profile || null;
+
+      const initials = String(username)
         .split(' ')
+        .filter(Boolean)
         .map((n: string) => n[0])
         .join('')
         .substring(0, 2)
-        .toUpperCase();
+        .toUpperCase() || 'US';
 
-      const avatarBg = roleColors[role.toLowerCase()] || roleColors['default'];
+      const roleKey = normalizeRoleKey(String(role));
+      const avatarBg = roleColors[roleKey] || roleColors['default'];
 
       let category = 'System Event';
       if (log.desc) {
-         const descLower = String(log.desc).toLowerCase();
-         if (descLower.includes('manual') || descLower.includes('turned') || descLower.includes('set to')) category = 'Manual controller';
-         else if (descLower.includes('alert') || descLower.includes('below')) category = 'Alert triggered';
-         else if (descLower.includes('role')) category = 'Role updated';
-         else if (descLower.includes('batch')) category = 'Batch updated';
+        const descLower = String(log.desc).toLowerCase();
+        if (
+          descLower.includes('manual') ||
+          descLower.includes('turned') ||
+          descLower.includes('set to')
+        ) {
+          category = 'Manual controller';
+        } else if (descLower.includes('alert') || descLower.includes('below')) {
+          category = 'Alert triggered';
+        } else if (descLower.includes('role')) {
+          category = 'Role updated';
+        } else if (descLower.includes('batch')) {
+          category = 'Batch updated';
+        }
       }
 
       return {
         id: log.AudID,
         dateTime: timeStr,
-        role: role,
+        role: String(role),
         notification: String(log.desc || 'No description'),
-        category: category,
-        user: username,
-        email: email,
-        profile: profile, // <--- added profile field
-        initials: initials,
-        avatarBg: avatarBg,
-        rawDate: log.created_at
+        category,
+        user: String(username),
+        email: String(email),
+        profile,
+        initials,
+        avatarBg,
+        rawDate: log.created_at,
       };
     });
 

@@ -7,31 +7,57 @@ import { cookies } from 'next/headers';
 import bcrypt from 'bcryptjs';
 import nodemailer from 'nodemailer';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-  '';
+const getSupabase = () => {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Missing Supabase server configuration.');
+  }
+  return createClient(supabaseUrl, supabaseKey);
+};
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+const escapeHtml = (value: string) =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT) || 587,
-  secure: false,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
+const isAdminRole = (role?: string | null) => {
+  const normalized = (role || '').trim().toLowerCase();
+  return normalized === 'administrator' || normalized === 'admin';
+};
+
+const isDeactivatedStatus = (status?: string | null) => {
+  const normalized = (status || 'Active').trim().toLowerCase();
+  return normalized === 'deactivated' || normalized === 'inactive';
+};
+
+const getTransporter = () => {
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    throw new Error('SMTP email service is not configured.');
+  }
+  return nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT) || 587,
+    secure: Number(process.env.SMTP_PORT) === 465,
+    auth: {
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS,
+    },
+  });
+};
 
 export async function updateLastSeenAction(username: string) {
-  if (!username) return;
+  const cleanUsername = typeof username === 'string' ? username.trim() : '';
+  if (!cleanUsername) return;
   try {
+    const supabase = getSupabase();
     await supabase
       .from('UserAcc')
       .update({ last_seen: new Date().toISOString() })
-      .eq('username', username);
+      .ilike('username', cleanUsername);
   } catch {
     // Silent catch to prevent background polling noise
   }
@@ -43,6 +69,8 @@ export async function fetchUsersDataAction(
   statusFilter = 'All statuses'
 ) {
   try {
+    const supabase = getSupabase();
+
     // Optimized: Fetch only non-sensitive display columns instead of '*'
     const { data: users, error } = await supabase
       .from('UserAcc')
@@ -59,15 +87,13 @@ export async function fetchUsersDataAction(
     let adminCount = 0;
     let deactivatedCount = 0;
 
-    // Single pass to compute Total, Active, and Deactivated account metrics
+    // Single pass to compute Total, Online, and Deactivated account metrics
     for (const u of users) {
-      const roleLower = (u.role || '').toLowerCase();
-      const statusLower = (u.status || 'Active').toLowerCase();
-      const isDeactivated = ['deactivated', 'inactive'].includes(statusLower);
+      const deactivated = isDeactivatedStatus(u.status);
 
-      if (roleLower === 'administrator' || roleLower === 'admin') adminCount++;
+      if (isAdminRole(u.role)) adminCount++;
 
-      if (isDeactivated) {
+      if (deactivated) {
         deactivatedCount++;
       } else {
         activeCount++;
@@ -77,7 +103,7 @@ export async function fetchUsersDataAction(
       }
     }
 
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     const roleFilterLower = roleFilter.toLowerCase();
     const statusFilterLower = statusFilter.toLowerCase();
 
@@ -90,8 +116,7 @@ export async function fetchUsersDataAction(
       const matchesRole =
         roleFilter === 'All roles' || user.role?.toLowerCase() === roleFilterLower;
 
-      const userStatus = (user.status || 'Active').toLowerCase();
-      const isUserDeactivated = ['deactivated', 'inactive'].includes(userStatus);
+      const isUserDeactivated = isDeactivatedStatus(user.status);
       const matchesStatus =
         statusFilter === 'All statuses' ||
         (statusFilterLower === 'active' && !isUserDeactivated) ||
@@ -148,19 +173,28 @@ export async function addUserAction(rawEmail: string) {
   }
 
   try {
-    // 1. Single-query check for duplicate email or generated username
-    const { data: existingUser, error: lookupError } = await supabase
+    const supabase = getSupabase();
+
+    // 1. Parameterized checks for duplicate email or generated username
+    const { data: existingByEmail, error: emailLookupError } = await supabase
       .from('UserAcc')
-      .select('email, username')
-      .or(`email.ilike.${email},username.ilike.${baseCredential}`)
+      .select('email')
+      .ilike('email', email)
       .maybeSingle();
 
-    if (lookupError) throw lookupError;
+    if (emailLookupError) throw emailLookupError;
+    if (existingByEmail) {
+      return { error: 'This email address is already registered.' };
+    }
 
-    if (existingUser) {
-      if (existingUser.email?.toLowerCase() === email) {
-        return { error: 'This email address is already registered.' };
-      }
+    const { data: existingByUsername, error: usernameLookupError } = await supabase
+      .from('UserAcc')
+      .select('username')
+      .ilike('username', baseCredential)
+      .maybeSingle();
+
+    if (usernameLookupError) throw usernameLookupError;
+    if (existingByUsername) {
       return {
         error: `The generated username "${baseCredential}" is already taken by another account.`,
       };
@@ -188,40 +222,63 @@ export async function addUserAction(rawEmail: string) {
     const hashedPassword = bcrypt.hashSync(baseCredential, salt);
 
     // 4. Insert the new active Staff account
-    const { error: insertError } = await supabase.from('UserAcc').insert([
-      {
-        username: baseCredential,
-        email,
-        password: hashedPassword,
-        role: 'Staff',
-        status: 'Active',
-        SettingID: newSetting?.SettingID ?? null,
-      },
-    ]);
+    const { data: insertedUser, error: insertError } = await supabase
+      .from('UserAcc')
+      .insert([
+        {
+          username: baseCredential,
+          email,
+          password: hashedPassword,
+          role: 'Staff',
+          status: 'Active',
+          SettingID: newSetting?.SettingID ?? null,
+        },
+      ])
+      .select('AccID')
+      .single();
 
-    if (insertError) throw insertError;
+    if (insertError) {
+      if (newSetting?.SettingID) {
+        await supabase.from('UserSettings').delete().eq('SettingID', newSetting.SettingID);
+      }
+      throw insertError;
+    }
 
-    // 5. Email the credentials to the user
-    const loginUrl = process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000';
-    await transporter.sendMail({
-      from: `"Sproutly Admin" <${process.env.SMTP_USER}>`,
-      to: email,
-      subject: 'Your Sproutly Account Credentials',
-      html: `
-        <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-          <h2 style="color: #1da055;">Welcome to Sproutly!</h2>
-          <p>An administrator has created an account for you. Use the credentials below to sign in:</p>
-          <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin: 20px 0;">
-            <p style="margin: 0 0 8px 0;"><strong>Username:</strong> ${baseCredential}</p>
-            <p style="margin: 0;"><strong>Temporary Password:</strong> ${baseCredential}</p>
+    // 5. Email the credentials to the user (roll back DB records if sending fails)
+    try {
+      const transporter = getTransporter();
+      const rawLoginUrl = process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000';
+      const safeLoginUrl = escapeHtml(rawLoginUrl);
+      const safeCredential = escapeHtml(baseCredential);
+
+      await transporter.sendMail({
+        from: `"Sproutly Admin" <${process.env.SMTP_USER}>`,
+        to: email,
+        subject: 'Your Sproutly Account Credentials',
+        html: `
+          <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #1da055;">Welcome to Sproutly!</h2>
+            <p>An administrator has created an account for you. Use the credentials below to sign in:</p>
+            <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin: 20px 0;">
+              <p style="margin: 0 0 8px 0;"><strong>Username:</strong> ${safeCredential}</p>
+              <p style="margin: 0;"><strong>Temporary Password:</strong> ${safeCredential}</p>
+            </div>
+            <p style="margin: 24px 0;">
+              <a href="${safeLoginUrl}" style="display:inline-block;padding:12px 24px;background-color:#1da055;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Login to Sproutly</a>
+            </p>
+            <p style="color: #666; font-size: 13px;">For security, please change your password in your profile settings after logging in.</p>
           </div>
-          <p style="margin: 24px 0;">
-            <a href="${loginUrl}" style="display:inline-block;padding:12px 24px;background-color:#1da055;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Login to Sproutly</a>
-          </p>
-          <p style="color: #666; font-size: 13px;">For security, please change your password in your profile settings after logging in.</p>
-        </div>
-      `,
-    });
+        `,
+      });
+    } catch (mailErr) {
+      if (insertedUser?.AccID) {
+        await supabase.from('UserAcc').delete().eq('AccID', insertedUser.AccID);
+      }
+      if (newSetting?.SettingID) {
+        await supabase.from('UserSettings').delete().eq('SettingID', newSetting.SettingID);
+      }
+      throw mailErr;
+    }
 
     revalidatePath('/dashboard/user-roles');
     return {
@@ -240,27 +297,33 @@ export async function updateUserRoleAction(accId: any, newRole: string) {
   }
 
   try {
+    const supabase = getSupabase();
     const cookieStore = await cookies();
-    const currentUsername = cookieStore.get('sproutly_session')?.value;
+    const currentUsername = cookieStore.get('sproutly_session')?.value?.trim();
 
-    if (newRole.toLowerCase() === 'administrator' || newRole.toLowerCase() === 'admin') {
+    let didDemoteSelf = false;
+
+    if (isAdminRole(newRole)) {
       const { data: targetUser } = await supabase
         .from('UserAcc')
         .select('username')
         .eq('AccID', accId)
-        .single();
+        .maybeSingle();
 
       if (
         targetUser &&
         currentUsername &&
         targetUser.username.toLowerCase() !== currentUsername.toLowerCase()
       ) {
-        await supabase
+        const { error: demoteError } = await supabase
           .from('UserAcc')
           .update({ role: 'Staff' })
           .ilike('username', currentUsername);
 
+        if (demoteError) throw demoteError;
+
         cookieStore.delete('sproutly_session');
+        didDemoteSelf = true;
       }
     }
 
@@ -271,7 +334,7 @@ export async function updateUserRoleAction(accId: any, newRole: string) {
 
     if (error) throw error;
     revalidatePath('/dashboard/user-roles');
-    return { success: true, demoted: !!currentUsername };
+    return { success: true, demoted: didDemoteSelf };
   } catch (err: any) {
     console.error('Error updating role:', err);
     return { error: err.message };
@@ -284,20 +347,15 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
   }
 
   try {
+    const supabase = getSupabase();
     const { data: targetUser } = await supabase
       .from('UserAcc')
       .select('role, SettingID, status')
       .eq('AccID', accId)
-      .single();
+      .maybeSingle();
 
-    if (
-      targetUser &&
-      (targetUser.role?.toLowerCase() === 'administrator' ||
-        targetUser.role?.toLowerCase() === 'admin')
-    ) {
-      if (['deactivated', 'inactive'].includes(newStatus.toLowerCase())) {
-        return { error: 'Administrator accounts cannot be deactivated.' };
-      }
+    if (targetUser && isAdminRole(targetUser.role) && isDeactivatedStatus(newStatus)) {
+      return { error: 'Administrator accounts cannot be deactivated.' };
     }
 
     const updatePayload: any = { status: newStatus };

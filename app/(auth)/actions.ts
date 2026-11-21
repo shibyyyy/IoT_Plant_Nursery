@@ -4,7 +4,7 @@
 import { createClient } from '@supabase/supabase-js';
 import bcrypt from 'bcryptjs';
 import { redirect } from 'next/navigation';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 
@@ -18,10 +18,11 @@ const supabaseKey =
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 // Configure the Gmail SMTP Transporter
+const smtpPort = Number(process.env.SMTP_PORT) || 587;
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT) || 587,
-  secure: false, // true for port 465, false for 587
+  port: smtpPort,
+  secure: smtpPort === 465, // true for port 465, false for 587
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
@@ -29,23 +30,38 @@ const transporter = nodemailer.createTransport({
 });
 
 export async function loginAction(prevState: any, formData: FormData) {
-  const username = (formData.get('username') as string)?.trim();
+  const rawIdentifier =
+    ((formData.get('identifier') ?? formData.get('username')) as string) || '';
+  const identifier = rawIdentifier.trim();
   const password = formData.get('password') as string;
 
-  if (!username || !password) {
-    return { error: 'Please fill in all fields.' };
+  if (!identifier || !password) {
+    return { error: 'Please fill in all fields.', identifier };
   }
 
   try {
-    const { data: user, error } = await supabase
+    const primaryColumn = identifier.includes('@') ? 'email' : 'username';
+    const secondaryColumn = identifier.includes('@') ? 'username' : 'email';
+
+    let { data: user, error } = await supabase
       .from('UserAcc')
       .select('*')
-      .ilike('username', username)
+      .ilike(primaryColumn, identifier)
       .maybeSingle();
+
+    if (!error && !user) {
+      const fallback = await supabase
+        .from('UserAcc')
+        .select('*')
+        .ilike(secondaryColumn, identifier)
+        .maybeSingle();
+      user = fallback.data;
+      error = fallback.error;
+    }
 
     if (error || !user) {
       console.error('Login user lookup failed:', error);
-      return { error: 'Invalid username or password.' };
+      return { error: 'Invalid username/email or password.', identifier };
     }
 
     let isPasswordValid = false;
@@ -55,20 +71,27 @@ export async function loginAction(prevState: any, formData: FormData) {
       isPasswordValid = user.password === password;
     }
 
-    if (!isPasswordValid) return { error: 'Invalid username or password.' };
+    if (!isPasswordValid) {
+      return { error: 'Invalid username/email or password.', identifier };
+    }
 
     const accountStatus = user.status ? user.status.toLowerCase() : 'active';
-    if (accountStatus === 'pending') return { error: 'Account registration is still under review.' };
-    if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
-      return { error: 'Account deactivated, contact the Admin.' };
+    if (accountStatus === 'pending') {
+      return { error: 'Account registration is still under review.', identifier };
     }
-    if (accountStatus === 'rejected') return { error: 'Account registration rejected, contact the Admin.' };
+    if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
+      return { error: 'Account deactivated, contact the Admin.', identifier };
+    }
+    if (accountStatus === 'rejected') {
+      return { error: 'Account registration rejected, contact the Admin.', identifier };
+    }
 
     const cookieStore = await cookies();
     cookieStore.set({
       name: 'sproutly_session',
       value: user.username.trim(),
-      httpOnly: false,
+      httpOnly: true,
+      sameSite: 'lax',
       secure: process.env.NODE_ENV === 'production',
       path: '/',
       maxAge: 60 * 60 * 24,
@@ -76,7 +99,7 @@ export async function loginAction(prevState: any, formData: FormData) {
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
     console.error('Login error:', err);
-    return { error: 'An unexpected error occurred. Please try again.' };
+    return { error: 'An unexpected error occurred. Please try again.', identifier };
   }
 
   redirect('/dashboard');
@@ -149,7 +172,23 @@ export async function forgotPasswordAction(prevState: any, formData: FormData) {
 
     if (updateError) throw updateError;
 
-    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000';
+    // Resolve active host/protocol dynamically for Vercel, custom domains, and localhost
+    const headersList = await headers();
+    const host = headersList.get('x-forwarded-host') || headersList.get('host');
+    const isLocalHost =
+      host?.includes('localhost') ||
+      host?.startsWith('127.') ||
+      host?.startsWith('192.168.') ||
+      host?.startsWith('172.');
+    const proto = headersList.get('x-forwarded-proto') || (isLocalHost ? 'http' : 'https');
+
+    const baseUrl = host
+      ? `${proto}://${host}`
+      : process.env.NEXT_PUBLIC_BASE_URL ||
+        (process.env.VERCEL_PROJECT_PRODUCTION_URL
+          ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+          : 'http://localhost:3000');
+
     const resetLink = `${baseUrl}/reset-password?token=${resetToken}`;
 
     // Send the email via Gmail SMTP
@@ -201,7 +240,7 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
 
     if (error || !user) return { error: 'Invalid or expired reset token.' };
 
-    if (new Date(user.reset_token_expiry).getTime() < Date.now()) {
+    if (!user.reset_token_expiry || new Date(user.reset_token_expiry).getTime() < Date.now()) {
       return { error: 'This reset link has expired. Please request a new one.' };
     }
 
@@ -234,6 +273,7 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
 
     if (updateError) throw updateError;
   } catch (err: any) {
+    if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
     console.error('Reset password error:', err);
     return { error: 'An unexpected error occurred. Please try again.' };
   }

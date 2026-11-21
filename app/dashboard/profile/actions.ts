@@ -23,7 +23,33 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
+const USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_AVATAR_DATA_URL_LENGTH = 5_600_000; // 
+const MAX_OTP_ATTEMPTS = 5;
+
+function hashOtpPayload(payload: string): string {
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+function packOtpToken(hash: string, attemptsRemaining = MAX_OTP_ATTEMPTS): string {
+  return `${hash}:${attemptsRemaining}`;
+}
+
+function unpackOtpToken(rawToken: string): { hash: string; attemptsRemaining: number } {
+  const [hash, attemptsStr] = rawToken.split(':');
+  const parsedAttempts = attemptsStr !== undefined ? Number(attemptsStr) : MAX_OTP_ATTEMPTS;
+  return {
+    hash: hash || '',
+    attemptsRemaining: Number.isFinite(parsedAttempts) ? parsedAttempts : MAX_OTP_ATTEMPTS,
+  };
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
 
 export async function fetchProfileDataAction() {
   try {
@@ -38,7 +64,7 @@ export async function fetchProfileDataAction() {
     const { data, error } = await supabase
       .from('UserAcc')
       .select('username, email, profile, role')
-      .eq('username', sessionUsername)
+      .ilike('username', sessionUsername)
       .single();
 
     if (error || !data) {
@@ -57,7 +83,10 @@ export async function checkUsernameExistsAction(username: string) {
     const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
     const trimmed = username.trim();
 
-    if (!trimmed || trimmed === currentSessionUsername) {
+    if (
+      !trimmed ||
+      (currentSessionUsername && trimmed.toLowerCase() === currentSessionUsername.toLowerCase())
+    ) {
       return { exists: false };
     }
 
@@ -65,7 +94,7 @@ export async function checkUsernameExistsAction(username: string) {
     const { data } = await supabase
       .from('UserAcc')
       .select('username')
-      .eq('username', trimmed)
+      .ilike('username', trimmed)
       .maybeSingle();
 
     return { exists: !!data };
@@ -91,7 +120,11 @@ export async function checkEmailExistsAction(email: string) {
       .ilike('email', trimmed)
       .maybeSingle();
 
-    if (data && data.username !== currentSessionUsername) {
+    if (
+      data &&
+      (!currentSessionUsername ||
+        data.username.toLowerCase() !== currentSessionUsername.toLowerCase())
+    ) {
       return { exists: true };
     }
     return { exists: false };
@@ -112,12 +145,14 @@ export async function updateUsernameAction(newUsername: string) {
 
     const trimmedUsername = newUsername.trim();
 
-    if (trimmedUsername.length < 8 || trimmedUsername.length > 12) {
-      return { error: 'Username must be between 8 and 12 characters.' };
+    if (trimmedUsername.length < 3 || trimmedUsername.length > 20) {
+      return { error: 'Username must be between 3 and 20 characters.' };
     }
 
-    if (trimmedUsername === currentSessionUsername) {
-      return { success: true };
+    if (!USERNAME_REGEX.test(trimmedUsername)) {
+      return {
+        error: 'Username can only contain letters, numbers, dots, underscores, and hyphens.',
+      };
     }
 
     const supabase = getSupabase();
@@ -125,19 +160,25 @@ export async function updateUsernameAction(newUsername: string) {
     const { data: currentUser } = await supabase
       .from('UserAcc')
       .select('AccID, username')
-      .eq('username', currentSessionUsername)
+      .ilike('username', currentSessionUsername)
       .single();
 
     if (!currentUser) return { error: 'User not found.' };
 
-    const { data: existingUser } = await supabase
-      .from('UserAcc')
-      .select('username')
-      .eq('username', trimmedUsername)
-      .maybeSingle();
+    if (trimmedUsername === currentUser.username) {
+      return { success: true };
+    }
 
-    if (existingUser) {
-      return { error: 'Username is already taken.' };
+    if (trimmedUsername.toLowerCase() !== currentUser.username.toLowerCase()) {
+      const { data: existingUser } = await supabase
+        .from('UserAcc')
+        .select('username')
+        .ilike('username', trimmedUsername)
+        .maybeSingle();
+
+      if (existingUser) {
+        return { error: 'Username is already taken.' };
+      }
     }
 
     const { error } = await supabase
@@ -153,7 +194,7 @@ export async function updateUsernameAction(newUsername: string) {
 
     await supabase.from('Audit').insert([
       {
-        desc: `User '${currentSessionUsername}' changed their username to '${trimmedUsername}'`,
+        desc: `User '${currentUser.username}' changed their username to '${trimmedUsername}'`,
         AccID: currentUser.AccID,
         created_at: nowIso,
       },
@@ -173,6 +214,7 @@ export async function updateUsernameAction(newUsername: string) {
       value: trimmedUsername,
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
       path: '/',
       maxAge: 60 * 60 * 24,
     });
@@ -194,21 +236,28 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
     }
 
     const trimmedNewEmail = newEmail.trim();
-    const trimmedUsername = newUsername?.trim();
+    const trimmedUsername = newUsername !== undefined ? newUsername.trim() : undefined;
 
     if (!EMAIL_REGEX.test(trimmedNewEmail)) {
-      return { error: 'Email must be a valid format with a 2-3 letter extension (e.g., .com, .ph, .org).' };
+      return { error: 'Please enter a valid email address (e.g., name@example.com).' };
     }
 
-    if (trimmedUsername && (trimmedUsername.length < 8 || trimmedUsername.length > 12)) {
-      return { error: 'Username must be between 8 and 12 characters.' };
+    if (trimmedUsername !== undefined) {
+      if (trimmedUsername.length < 3 || trimmedUsername.length > 20) {
+        return { error: 'Username must be between 3 and 20 characters.' };
+      }
+      if (!USERNAME_REGEX.test(trimmedUsername)) {
+        return {
+          error: 'Username can only contain letters, numbers, dots, underscores, and hyphens.',
+        };
+      }
     }
 
     const supabase = getSupabase();
     const { data: currentUser, error: userError } = await supabase
       .from('UserAcc')
       .select('AccID, username, email')
-      .eq('username', currentSessionUsername)
+      .ilike('username', currentSessionUsername)
       .single();
 
     if (userError || !currentUser) {
@@ -224,11 +273,14 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
     }
 
     // Validate new username uniqueness if it is also being changed
-    if (trimmedUsername && trimmedUsername !== currentSessionUsername) {
+    if (
+      trimmedUsername &&
+      trimmedUsername.toLowerCase() !== currentUser.username.toLowerCase()
+    ) {
       const { data: existingUsername } = await supabase
         .from('UserAcc')
         .select('username')
-        .eq('username', trimmedUsername)
+        .ilike('username', trimmedUsername)
         .maybeSingle();
 
       if (existingUsername) {
@@ -247,14 +299,19 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
       return { error: 'This email address is already registered to another account.' };
     }
 
+    const normalizedTargetUsername =
+      trimmedUsername && trimmedUsername !== currentUser.username ? trimmedUsername : '';
+
     const code = crypto.randomInt(100000, 1000000).toString();
-    const hashedCode = crypto.createHash('sha256').update(code).digest('hex');
+    const boundHash = hashOtpPayload(
+      `email-change:${currentUser.AccID}:${trimmedNewEmail.toLowerCase()}:${normalizedTargetUsername}:${code}`
+    );
     const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
       .update({
-        reset_token: hashedCode,
+        reset_token: packOtpToken(boundHash, MAX_OTP_ATTEMPTS),
         reset_token_expiry: expiry,
       })
       .eq('AccID', currentUser.AccID);
@@ -303,25 +360,32 @@ export async function verifyEmailChangeAction(
 
     const trimmedCode = verificationCode?.trim();
     const trimmedNewEmail = newEmail.trim();
-    const trimmedUsername = newUsername?.trim();
+    const trimmedUsername = newUsername !== undefined ? newUsername.trim() : undefined;
 
     if (!trimmedCode || trimmedCode.length !== 6) {
       return { error: 'Please enter the 6-digit verification code.' };
     }
 
     if (!EMAIL_REGEX.test(trimmedNewEmail)) {
-      return { error: 'Email must be a valid format with a 2-3 letter extension (e.g., .com, .ph, .org).' };
+      return { error: 'Please enter a valid email address (e.g., name@example.com).' };
     }
 
-    if (trimmedUsername && (trimmedUsername.length < 8 || trimmedUsername.length > 12)) {
-      return { error: 'Username must be between 8 and 12 characters.' };
+    if (trimmedUsername !== undefined) {
+      if (trimmedUsername.length < 3 || trimmedUsername.length > 20) {
+        return { error: 'Username must be between 3 and 20 characters.' };
+      }
+      if (!USERNAME_REGEX.test(trimmedUsername)) {
+        return {
+          error: 'Username can only contain letters, numbers, dots, underscores, and hyphens.',
+        };
+      }
     }
 
     const supabase = getSupabase();
     const { data: currentUser, error: userError } = await supabase
       .from('UserAcc')
       .select('AccID, username, email, reset_token, reset_token_expiry')
-      .eq('username', currentSessionUsername)
+      .ilike('username', currentSessionUsername)
       .single();
 
     if (userError || !currentUser) {
@@ -336,18 +400,56 @@ export async function verifyEmailChangeAction(
       return { error: 'Verification code has expired. Please request a new one.' };
     }
 
-    const hashedInput = crypto.createHash('sha256').update(trimmedCode).digest('hex');
-    if (hashedInput !== currentUser.reset_token) {
-      return { error: 'Invalid verification code. Please check your current email and try again.' };
+    const { hash: storedHash, attemptsRemaining } = unpackOtpToken(currentUser.reset_token);
+
+    if (attemptsRemaining <= 0) {
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: null, reset_token_expiry: null })
+        .eq('AccID', currentUser.AccID);
+      return { error: 'Too many failed attempts. Please request a new verification code.' };
     }
 
-    const isUsernameChanged = Boolean(trimmedUsername && trimmedUsername !== currentSessionUsername);
+    const isUsernameChanged = Boolean(trimmedUsername && trimmedUsername !== currentUser.username);
+    const normalizedTargetUsername = isUsernameChanged && trimmedUsername ? trimmedUsername : '';
 
-    if (isUsernameChanged && trimmedUsername) {
+    const expectedHash = hashOtpPayload(
+      `email-change:${currentUser.AccID}:${trimmedNewEmail.toLowerCase()}:${normalizedTargetUsername}:${trimmedCode}`
+    );
+
+    if (!timingSafeHexEqual(expectedHash, storedHash)) {
+      const nextAttempts = attemptsRemaining - 1;
+      if (nextAttempts <= 0) {
+        await supabase
+          .from('UserAcc')
+          .update({ reset_token: null, reset_token_expiry: null })
+          .eq('AccID', currentUser.AccID);
+        return {
+          error: 'Too many failed attempts. This code has been invalidated—please request a new one.',
+        };
+      }
+
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: packOtpToken(storedHash, nextAttempts) })
+        .eq('AccID', currentUser.AccID);
+
+      return {
+        error: `Invalid verification code. ${nextAttempts} attempt${
+          nextAttempts === 1 ? '' : 's'
+        } remaining.`,
+      };
+    }
+
+    if (
+      isUsernameChanged &&
+      trimmedUsername &&
+      trimmedUsername.toLowerCase() !== currentUser.username.toLowerCase()
+    ) {
       const { data: existingUsername } = await supabase
         .from('UserAcc')
         .select('username')
-        .eq('username', trimmedUsername)
+        .ilike('username', trimmedUsername)
         .maybeSingle();
 
       if (existingUsername) {
@@ -387,8 +489,8 @@ export async function verifyEmailChangeAction(
     const nowIso = new Date().toISOString();
     const auditDesc =
       isUsernameChanged && trimmedUsername
-        ? `User '${currentSessionUsername}' updated their username to '${trimmedUsername}' and verified email change to '${trimmedNewEmail}'`
-        : `User '${currentSessionUsername}' verified and updated their email to '${trimmedNewEmail}'`;
+        ? `User '${currentUser.username}' updated their username to '${trimmedUsername}' and verified email change to '${trimmedNewEmail}'`
+        : `User '${currentUser.username}' verified and updated their email to '${trimmedNewEmail}'`;
 
     await supabase.from('Audit').insert([
       {
@@ -413,6 +515,7 @@ export async function verifyEmailChangeAction(
         value: trimmedUsername,
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
         path: '/',
         maxAge: 60 * 60 * 24,
       });
@@ -431,11 +534,19 @@ export async function updateAvatarAction(profileUrl: string) {
 
     if (!sessionUsername) return { error: 'Not authenticated' };
 
+    if (
+      typeof profileUrl !== 'string' ||
+      profileUrl.length > MAX_AVATAR_DATA_URL_LENGTH ||
+      !DATA_IMAGE_REGEX.test(profileUrl)
+    ) {
+      return { error: 'Invalid or oversized image format. Please upload a valid JPEG, PNG, or WebP image.' };
+    }
+
     const supabase = getSupabase();
     const { data: currentUser } = await supabase
       .from('UserAcc')
-      .select('AccID')
-      .eq('username', sessionUsername)
+      .select('AccID, username')
+      .ilike('username', sessionUsername)
       .single();
 
     if (!currentUser) return { error: 'User not found.' };
@@ -443,7 +554,7 @@ export async function updateAvatarAction(profileUrl: string) {
     const { error } = await supabase
       .from('UserAcc')
       .update({ profile: profileUrl })
-      .eq('username', sessionUsername);
+      .eq('AccID', currentUser.AccID);
 
     if (error) return { error: 'Failed to update profile picture.' };
 
@@ -451,7 +562,7 @@ export async function updateAvatarAction(profileUrl: string) {
 
     await supabase.from('Audit').insert([
       {
-        desc: `User '${sessionUsername}' updated their profile picture`,
+        desc: `User '${currentUser.username}' updated their profile picture`,
         AccID: currentUser.AccID,
         created_at: nowIso,
       },
@@ -482,8 +593,8 @@ export async function removeAvatarAction() {
     const supabase = getSupabase();
     const { data: currentUser } = await supabase
       .from('UserAcc')
-      .select('AccID')
-      .eq('username', sessionUsername)
+      .select('AccID, username')
+      .ilike('username', sessionUsername)
       .single();
 
     if (!currentUser) return { error: 'User not found.' };
@@ -491,7 +602,7 @@ export async function removeAvatarAction() {
     const { error } = await supabase
       .from('UserAcc')
       .update({ profile: null })
-      .eq('username', sessionUsername);
+      .eq('AccID', currentUser.AccID);
 
     if (error) return { error: 'Failed to remove profile picture.' };
 
@@ -499,7 +610,7 @@ export async function removeAvatarAction() {
 
     await supabase.from('Audit').insert([
       {
-        desc: `User '${sessionUsername}' removed their profile picture`,
+        desc: `User '${currentUser.username}' removed their profile picture`,
         AccID: currentUser.AccID,
         created_at: nowIso,
       },
@@ -538,7 +649,7 @@ export async function sendPasswordVerificationCodeAction(inputEmail: string) {
     const { data: user, error } = await supabase
       .from('UserAcc')
       .select('AccID, email')
-      .eq('username', sessionUsername)
+      .ilike('username', sessionUsername)
       .single();
 
     if (error || !user) {
@@ -550,13 +661,13 @@ export async function sendPasswordVerificationCodeAction(inputEmail: string) {
     }
 
     const code = crypto.randomInt(100000, 1000000).toString();
-    const hashedCode = crypto.createHash('sha256').update(code).digest('hex');
+    const boundHash = hashOtpPayload(`password-reset:${user.AccID}:${code}`);
     const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
       .update({
-        reset_token: hashedCode,
+        reset_token: packOtpToken(boundHash, MAX_OTP_ATTEMPTS),
         reset_token_expiry: expiry,
       })
       .eq('AccID', user.AccID);
@@ -605,8 +716,8 @@ export async function verifyPasswordCodeAction(code: string) {
     const supabase = getSupabase();
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('reset_token, reset_token_expiry')
-      .eq('username', sessionUsername)
+      .select('AccID, reset_token, reset_token_expiry')
+      .ilike('username', sessionUsername)
       .single();
 
     if (error || !user || !user.reset_token || !user.reset_token_expiry) {
@@ -617,9 +728,40 @@ export async function verifyPasswordCodeAction(code: string) {
       return { error: 'Verification code has expired. Please request a new one.' };
     }
 
-    const hashedInput = crypto.createHash('sha256').update(trimmedCode).digest('hex');
-    if (hashedInput !== user.reset_token) {
-      return { error: 'Invalid verification code. Please check your email and try again.' };
+    const { hash: storedHash, attemptsRemaining } = unpackOtpToken(user.reset_token);
+
+    if (attemptsRemaining <= 0) {
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: null, reset_token_expiry: null })
+        .eq('AccID', user.AccID);
+      return { error: 'Too many failed attempts. Please request a new verification code.' };
+    }
+
+    const expectedHash = hashOtpPayload(`password-reset:${user.AccID}:${trimmedCode}`);
+
+    if (!timingSafeHexEqual(expectedHash, storedHash)) {
+      const nextAttempts = attemptsRemaining - 1;
+      if (nextAttempts <= 0) {
+        await supabase
+          .from('UserAcc')
+          .update({ reset_token: null, reset_token_expiry: null })
+          .eq('AccID', user.AccID);
+        return {
+          error: 'Too many failed attempts. This code has been invalidated—please request a new one.',
+        };
+      }
+
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: packOtpToken(storedHash, nextAttempts) })
+        .eq('AccID', user.AccID);
+
+      return {
+        error: `Invalid verification code. ${nextAttempts} attempt${
+          nextAttempts === 1 ? '' : 's'
+        } remaining.`,
+      };
     }
 
     return { success: true };
@@ -645,8 +787,8 @@ export async function changePasswordAction(verificationCode: string, newPass: st
     const supabase = getSupabase();
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('AccID, password, reset_token, reset_token_expiry')
-      .eq('username', sessionUsername)
+      .select('AccID, username, password, reset_token, reset_token_expiry')
+      .ilike('username', sessionUsername)
       .single();
 
     if (error || !user) {
@@ -661,8 +803,35 @@ export async function changePasswordAction(verificationCode: string, newPass: st
       return { error: 'Verification session expired. Please request a new code.' };
     }
 
-    const hashedInput = crypto.createHash('sha256').update((verificationCode || '').trim()).digest('hex');
-    if (hashedInput !== user.reset_token) {
+    const { hash: storedHash, attemptsRemaining } = unpackOtpToken(user.reset_token);
+
+    if (attemptsRemaining <= 0) {
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: null, reset_token_expiry: null })
+        .eq('AccID', user.AccID);
+      return { error: 'Too many failed attempts. Please request a new verification code.' };
+    }
+
+    const expectedHash = hashOtpPayload(
+      `password-reset:${user.AccID}:${(verificationCode || '').trim()}`
+    );
+
+    if (!timingSafeHexEqual(expectedHash, storedHash)) {
+      const nextAttempts = attemptsRemaining - 1;
+      if (nextAttempts <= 0) {
+        await supabase
+          .from('UserAcc')
+          .update({ reset_token: null, reset_token_expiry: null })
+          .eq('AccID', user.AccID);
+        return { error: 'Verification session invalidated due to too many failed attempts.' };
+      }
+
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: packOtpToken(storedHash, nextAttempts) })
+        .eq('AccID', user.AccID);
+
       return { error: 'Invalid verification code.' };
     }
 
@@ -680,7 +849,7 @@ export async function changePasswordAction(verificationCode: string, newPass: st
         reset_token: null,
         reset_token_expiry: null,
       })
-      .eq('username', sessionUsername);
+      .eq('AccID', user.AccID);
 
     if (updateError) {
       return { error: 'Failed to update password in database.' };
@@ -690,7 +859,7 @@ export async function changePasswordAction(verificationCode: string, newPass: st
 
     await supabase.from('Audit').insert([
       {
-        desc: `User '${sessionUsername}' changed their account password`,
+        desc: `User '${user.username}' changed their account password`,
         AccID: user.AccID,
         created_at: nowIso,
       },
@@ -708,5 +877,36 @@ export async function changePasswordAction(verificationCode: string, newPass: st
     return { success: true };
   } catch {
     return { error: 'An unexpected error occurred.' };
+  }
+}
+
+export async function logoutAction() {
+  try {
+    const cookieStore = await cookies();
+    const sessionUsername = cookieStore.get('sproutly_session')?.value;
+
+    if (sessionUsername) {
+      const supabase = getSupabase();
+      const { data: currentUser } = await supabase
+        .from('UserAcc')
+        .select('AccID, username')
+        .ilike('username', sessionUsername)
+        .maybeSingle();
+
+      if (currentUser) {
+        await supabase.from('Audit').insert([
+          {
+            desc: `User '${currentUser.username}' logged out`,
+            AccID: currentUser.AccID,
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
+    }
+
+    cookieStore.delete('sproutly_session');
+    return { success: true };
+  } catch {
+    return { success: true };
   }
 }

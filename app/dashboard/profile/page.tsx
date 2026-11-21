@@ -14,6 +14,7 @@ import {
   removeAvatarAction,
   checkUsernameExistsAction,
   checkEmailExistsAction,
+  logoutAction,
 } from './actions';
 
 export default function ProfileSettingsPage() {
@@ -27,10 +28,34 @@ export default function ProfileSettingsPage() {
   const [tempEmail, setTempEmail] = useState('');
   const [tempUsername, setTempUsername] = useState('');
   const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Validation states
   const [usernameError, setUsernameError] = useState<string | null>(null);
   const [emailError, setEmailError] = useState<string | null>(null);
+
+  // Debounce & sequence refs to prevent async race conditions on keystrokes
+  const usernameDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emailDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const usernameCheckSeqRef = useRef(0);
+  const emailCheckSeqRef = useRef(0);
+
+  // Custom feedback pop-up modal state (replaces browser alert pop-ups)
+  const [feedbackModal, setFeedbackModal] = useState<{
+    isOpen: boolean;
+    type: 'success' | 'error';
+    title: string;
+    message: string;
+  }>({
+    isOpen: false,
+    type: 'success',
+    title: '',
+    message: '',
+  });
+
+  // Remove-photo confirmation modal state (replaces browser confirm pop-up)
+  const [isRemovePhotoModalOpen, setIsRemovePhotoModalOpen] = useState(false);
+  const [isRemovingPhoto, setIsRemovingPhoto] = useState(false);
 
   // Email change OTP verification modal states
   const [isEmailVerifyModalOpen, setIsEmailVerifyModalOpen] = useState(false);
@@ -52,6 +77,23 @@ export default function ProfileSettingsPage() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const openFeedbackModal = (
+    type: 'success' | 'error',
+    title: string,
+    message: string
+  ) => {
+    setFeedbackModal({
+      isOpen: true,
+      type,
+      title,
+      message,
+    });
+  };
+
+  const closeFeedbackModal = () => {
+    setFeedbackModal((prev) => ({ ...prev, isOpen: false }));
+  };
+
   useEffect(() => {
     async function loadProfile() {
       const result = await fetchProfileDataAction();
@@ -68,7 +110,30 @@ export default function ProfileSettingsPage() {
     }
 
     loadProfile();
+
+    return () => {
+      if (usernameDebounceRef.current) clearTimeout(usernameDebounceRef.current);
+      if (emailDebounceRef.current) clearTimeout(emailDebounceRef.current);
+    };
   }, []);
+
+  // Allow closing custom feedback / confirmation modals with Escape
+  useEffect(() => {
+    if (!feedbackModal.isOpen && !isRemovePhotoModalOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (feedbackModal.isOpen) {
+          closeFeedbackModal();
+        } else if (isRemovePhotoModalOpen && !isRemovingPhoto) {
+          setIsRemovePhotoModalOpen(false);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [feedbackModal.isOpen, isRemovePhotoModalOpen, isRemovingPhoto]);
 
   // Track precisely what changed during edit mode
   const trimmedTempUsername = tempUsername.trim();
@@ -77,7 +142,21 @@ export default function ProfileSettingsPage() {
   const isEmailChanged = trimmedTempEmail.toLowerCase() !== email.trim().toLowerCase();
   const hasProfileChanges = isUsernameChanged || isEmailChanged;
 
+  const clearPendingValidationTimers = () => {
+    if (usernameDebounceRef.current) {
+      clearTimeout(usernameDebounceRef.current);
+      usernameDebounceRef.current = null;
+    }
+    if (emailDebounceRef.current) {
+      clearTimeout(emailDebounceRef.current);
+      emailDebounceRef.current = null;
+    }
+    usernameCheckSeqRef.current += 1;
+    emailCheckSeqRef.current += 1;
+  };
+
   const handleStartEditing = () => {
+    clearPendingValidationTimers();
     setTempEmail(email);
     setTempUsername(username);
     setUsernameError(null);
@@ -86,6 +165,7 @@ export default function ProfileSettingsPage() {
   };
 
   const handleCancelEditing = () => {
+    clearPendingValidationTimers();
     setIsEditing(false);
     setTempEmail(email);
     setTempUsername(username);
@@ -93,50 +173,89 @@ export default function ProfileSettingsPage() {
     setEmailError(null);
   };
 
-  // Validate username only when modified from the current username
-  const handleUsernameChange = async (val: string) => {
+  // Validate username with debounce + sequence guard to avoid race conditions
+  const handleUsernameChange = (val: string) => {
     setTempUsername(val);
     const trimmed = val.trim();
+
+    if (usernameDebounceRef.current) {
+      clearTimeout(usernameDebounceRef.current);
+      usernameDebounceRef.current = null;
+    }
+    const seq = ++usernameCheckSeqRef.current;
 
     if (trimmed === username) {
       setUsernameError(null);
       return;
     }
 
-    if (trimmed.length < 8 || trimmed.length > 12) {
-      setUsernameError('Username must be 8-12 characters long.');
+    if (trimmed.length < 3 || trimmed.length > 20) {
+      setUsernameError('Username must be 3-20 characters long.');
       return;
     }
 
-    const res = await checkUsernameExistsAction(trimmed);
-    setUsernameError(res.exists ? 'Username is already taken.' : null);
+    if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+      setUsernameError(
+        'Username can only contain letters, numbers, dots, underscores, and hyphens.'
+      );
+      return;
+    }
+
+    setUsernameError(null);
+
+    if (trimmed.toLowerCase() === username.toLowerCase()) {
+      return;
+    }
+
+    usernameDebounceRef.current = setTimeout(async () => {
+      const res = await checkUsernameExistsAction(trimmed);
+      if (seq === usernameCheckSeqRef.current) {
+        setUsernameError(res.exists ? 'Username is already taken.' : null);
+      }
+    }, 300);
   };
 
-  // Validate email only when modified from the current email
-  const handleEmailChange = async (val: string) => {
+  // Validate email with debounce + sequence guard to avoid race conditions
+  const handleEmailChange = (val: string) => {
     setTempEmail(val);
     const trimmed = val.trim();
+
+    if (emailDebounceRef.current) {
+      clearTimeout(emailDebounceRef.current);
+      emailDebounceRef.current = null;
+    }
+    const seq = ++emailCheckSeqRef.current;
 
     if (trimmed.toLowerCase() === email.trim().toLowerCase()) {
       setEmailError(null);
       return;
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,3}$/;
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
     if (!emailRegex.test(trimmed)) {
-      setEmailError('Invalid email format (must have a 2-3 letter extension like .com, .ph).');
+      setEmailError('Please enter a valid email address (e.g., name@example.com).');
       return;
     }
 
-    const res = await checkEmailExistsAction(trimmed);
-    setEmailError(res.exists ? 'Email is already taken.' : null);
+    setEmailError(null);
+
+    emailDebounceRef.current = setTimeout(async () => {
+      const res = await checkEmailExistsAction(trimmed);
+      if (seq === emailCheckSeqRef.current) {
+        setEmailError(res.exists ? 'Email is already taken.' : null);
+      }
+    }, 300);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
 
     if (usernameError || emailError) {
-      alert('Please fix the validation errors before saving.');
+      openFeedbackModal(
+        'error',
+        'Validation Error',
+        'Please fix the validation errors before saving.'
+      );
       return;
     }
 
@@ -159,7 +278,7 @@ export default function ProfileSettingsPage() {
       setIsSavingProfile(false);
 
       if (res.error) {
-        alert(res.error);
+        openFeedbackModal('error', 'Verification Failed', res.error);
         return;
       }
 
@@ -169,18 +288,22 @@ export default function ProfileSettingsPage() {
       return;
     }
 
-    // 3. Username-only change: update immediately without email verification
+    // 3. Username-only change: update immediately and show custom success pop-up
     setIsSavingProfile(true);
     const result = await updateUsernameAction(trimmedTempUsername);
     setIsSavingProfile(false);
 
     if (result.error) {
-      alert(result.error);
+      openFeedbackModal('error', 'Update Failed', result.error);
     } else {
       setUsername(trimmedTempUsername);
       setTempUsername(trimmedTempUsername);
       setIsEditing(false);
-      alert('Username updated successfully!');
+      openFeedbackModal(
+        'success',
+        'Details Updated',
+        `Your username has been successfully updated to ${trimmedTempUsername}.`
+      );
     }
   };
 
@@ -198,6 +321,7 @@ export default function ProfileSettingsPage() {
     if (res.error) {
       setEmailVerifyError(res.error);
     } else {
+      setEmailVerificationCode('');
       setEmailVerifySuccess(`A new verification code was sent to ${email}.`);
     }
   };
@@ -225,16 +349,18 @@ export default function ProfileSettingsPage() {
       setEmail(trimmedTempEmail);
       setTempEmail(trimmedTempEmail);
       setIsEditing(false);
-      setEmailVerifySuccess(
+      setIsEmailVerifyModalOpen(false);
+      setEmailVerificationCode('');
+      setEmailVerifyError(null);
+      setEmailVerifySuccess(null);
+
+      openFeedbackModal(
+        'success',
+        'Details Updated',
         isUsernameChanged
-          ? 'Username and email updated successfully!'
-          : 'Email updated successfully!'
+          ? 'Your username and email address have been successfully updated.'
+          : `Your email address has been successfully updated to ${trimmedTempEmail}.`
       );
-      setTimeout(() => {
-        setIsEmailVerifyModalOpen(false);
-        setEmailVerificationCode('');
-        setEmailVerifySuccess(null);
-      }, 1500);
     }
   };
 
@@ -291,8 +417,8 @@ export default function ProfileSettingsPage() {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 5 * 1024 * 1024) {
-      alert('File size exceeds 5MB limit.');
+    if (file.size > 4 * 1024 * 1024) {
+      openFeedbackModal('error', 'File Too Large', 'File size exceeds the 4MB limit.');
       e.target.value = '';
       return;
     }
@@ -306,27 +432,42 @@ export default function ProfileSettingsPage() {
       const res = await updateAvatarAction(compressedBase64);
       if (res.error) {
         setProfileUrl(previousProfileUrl);
-        alert(res.error);
+        openFeedbackModal('error', 'Upload Failed', res.error);
       } else {
-        alert('Profile picture updated successfully!');
+        openFeedbackModal(
+          'success',
+          'Profile Picture Updated',
+          'Your profile picture has been successfully updated.'
+        );
       }
     } catch (err: any) {
       setProfileUrl(previousProfileUrl);
-      alert(err.message || 'Failed to process image.');
+      openFeedbackModal('error', 'Upload Failed', err.message || 'Failed to process image.');
     } finally {
       e.target.value = '';
     }
   };
 
-  const handleRemovePhoto = async () => {
-    if (confirm('Are you sure you want to remove your profile picture?')) {
-      setProfileUrl(null);
-      const res = await removeAvatarAction();
-      if (res.error) {
-        alert(res.error);
-      } else {
-        alert('Profile picture removed.');
-      }
+  const handleConfirmRemovePhoto = async () => {
+    if (isRemovingPhoto) return;
+
+    setIsRemovingPhoto(true);
+    const previousProfileUrl = profileUrl;
+    setProfileUrl(null);
+
+    const res = await removeAvatarAction();
+    setIsRemovingPhoto(false);
+    setIsRemovePhotoModalOpen(false);
+
+    if (res.error) {
+      setProfileUrl(previousProfileUrl);
+      openFeedbackModal('error', 'Remove Failed', res.error);
+    } else {
+      openFeedbackModal(
+        'success',
+        'Profile Picture Removed',
+        'Your profile picture has been successfully removed.'
+      );
     }
   };
 
@@ -353,8 +494,7 @@ export default function ProfileSettingsPage() {
     setPasswordSuccess(null);
   };
 
-  const handleSendCodeSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const requestPasswordVerificationCode = async (isResend = false) => {
     setPasswordError(null);
     setPasswordSuccess(null);
 
@@ -369,10 +509,22 @@ export default function ProfileSettingsPage() {
 
     if (result.error) {
       setPasswordError(result.error);
+    } else if (isResend) {
+      setVerificationCode('');
+      setPasswordSuccess('A new verification code was sent! Check your inbox.');
     } else {
       setPasswordSuccess('Verification code sent! Check your inbox.');
       setPasswordStep('verify');
     }
+  };
+
+  const handleSendCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await requestPasswordVerificationCode(false);
+  };
+
+  const handleResendPasswordCode = async () => {
+    await requestPasswordVerificationCode(true);
   };
 
   const handleVerifyCodeSubmit = async (e: React.FormEvent) => {
@@ -409,13 +561,22 @@ export default function ProfileSettingsPage() {
     if (result.error) {
       setPasswordError(result.error);
     } else {
-      setPasswordSuccess('Password changed successfully!');
       setNewPassword('');
       setConfirmPassword('');
-      setTimeout(() => {
-        closePasswordModal();
-      }, 1500);
+      closePasswordModal();
+      openFeedbackModal(
+        'success',
+        'Password Updated',
+        'Your account password has been successfully changed.'
+      );
     }
+  };
+
+  const handleLogout = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    await logoutAction();
+    window.location.href = '/';
   };
 
   if (isLoading) {
@@ -530,7 +691,7 @@ export default function ProfileSettingsPage() {
                       <span className="text-gray-300">|</span>
                       <button
                         type="button"
-                        onClick={handleRemovePhoto}
+                        onClick={() => setIsRemovePhotoModalOpen(true)}
                         className="text-xs text-red-500 hover:underline font-semibold cursor-pointer"
                       >
                         Remove
@@ -545,7 +706,7 @@ export default function ProfileSettingsPage() {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold uppercase tracking-wider text-gray-500">
-                    Username (8-12 chars)
+                    Username (3-20 chars)
                   </label>
                   {isEditing && isUsernameChanged && !usernameError && (
                     <span className="text-[11px] font-semibold text-emerald-600">Modified</span>
@@ -625,15 +786,155 @@ export default function ProfileSettingsPage() {
           </div>
           <button
             type="button"
-            onClick={() => {
-              window.location.href = '/';
-            }}
-            className="bg-[#ef4444] text-white px-5 py-2.5 rounded-xl text-xs font-semibold hover:bg-red-600 transition-colors shadow-sm cursor-pointer self-start sm:self-auto"
+            disabled={isLoggingOut}
+            onClick={handleLogout}
+            className="bg-[#ef4444] text-white px-5 py-2.5 rounded-xl text-xs font-semibold hover:bg-red-600 transition-colors shadow-sm cursor-pointer self-start sm:self-auto disabled:opacity-60"
           >
-            Log out
+            {isLoggingOut ? 'Logging out...' : 'Log out'}
           </button>
         </div>
       </div>
+
+      {/* CUSTOM SUCCESS / STATUS POP-UP MODAL */}
+      {feedbackModal.isOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="profile-feedback-modal-title"
+          onClick={closeFeedbackModal}
+          className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-sm w-full p-6 space-y-5 relative animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="flex items-start space-x-3.5">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                  feedbackModal.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-100 text-[#1da055]'
+                    : 'bg-red-50 border-red-100 text-red-600'
+                }`}
+              >
+                {feedbackModal.type === 'success' ? (
+                  <svg
+                    className="w-5 h-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                  </svg>
+                ) : (
+                  <svg
+                    className="w-5 h-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                    />
+                  </svg>
+                )}
+              </div>
+              <div className="space-y-1 flex-1">
+                <h3
+                  id="profile-feedback-modal-title"
+                  className="text-base font-bold text-gray-900"
+                >
+                  {feedbackModal.title}
+                </h3>
+                <p className="text-xs sm:text-sm text-gray-500 leading-relaxed">
+                  {feedbackModal.message}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={closeFeedbackModal}
+                className={`px-5 py-2 rounded-xl text-xs font-semibold text-white transition-colors shadow-sm cursor-pointer ${
+                  feedbackModal.type === 'success'
+                    ? 'bg-[#1da055] hover:bg-green-600'
+                    : 'bg-gray-900 hover:bg-gray-800'
+                }`}
+                autoFocus
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REMOVE PROFILE PICTURE CONFIRMATION MODAL */}
+      {isRemovePhotoModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="remove-photo-modal-title"
+          onClick={() => {
+            if (!isRemovingPhoto) setIsRemovePhotoModalOpen(false);
+          }}
+          className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-sm w-full p-6 space-y-5 relative animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="flex items-start space-x-3.5">
+              <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-100 text-red-600 flex items-center justify-center shrink-0">
+                <svg
+                  className="w-5 h-5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+                  />
+                </svg>
+              </div>
+              <div className="space-y-1">
+                <h3 id="remove-photo-modal-title" className="text-base font-bold text-gray-900">
+                  Remove profile picture?
+                </h3>
+                <p className="text-xs sm:text-sm text-gray-500 leading-relaxed">
+                  Are you sure you want to remove your current profile picture?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end space-x-2.5 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                disabled={isRemovingPhoto}
+                onClick={() => setIsRemovePhotoModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRemovingPhoto}
+                onClick={handleConfirmRemovePhoto}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-red-600 text-white hover:bg-red-700 transition-colors shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isRemovingPhoto ? 'Removing...' : 'Yes, remove'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* EMAIL CHANGE VERIFICATION MODAL */}
       {isEmailVerifyModalOpen && (
@@ -847,7 +1148,7 @@ export default function ProfileSettingsPage() {
                   <button
                     type="button"
                     disabled={isSubmittingModal}
-                    onClick={handleSendCodeSubmit}
+                    onClick={handleResendPasswordCode}
                     className="text-[#1da055] hover:underline font-semibold cursor-pointer"
                   >
                     Resend code

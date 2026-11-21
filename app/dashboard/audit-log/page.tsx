@@ -1,7 +1,7 @@
 // app/dashboard/audit-log/page.tsx
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { fetchAuditLogsAction } from './actions';
 
 interface AuditLogItem {
@@ -18,6 +18,11 @@ interface AuditLogItem {
   rawDate: string;
 }
 
+const isAdminRole = (role: string) => {
+  const lower = role.trim().toLowerCase();
+  return lower === 'admin' || lower === 'administrator';
+};
+
 export default function AuditLogPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('All roles');
@@ -25,20 +30,27 @@ export default function AuditLogPage() {
 
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const isFetchingRef = useRef(false);
 
   // Pagination state (5 items per page)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
-  useEffect(() => {
-    async function loadData() {
+  const loadData = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    try {
       const res = await fetchAuditLogsAction();
       if (res.success) {
         setAuditLogs(res.logs);
       }
+    } finally {
+      isFetchingRef.current = false;
       setIsLoading(false);
     }
+  }, []);
 
+  useEffect(() => {
     loadData();
 
     // Polling interval set to 3 seconds for updates
@@ -47,7 +59,7 @@ export default function AuditLogPage() {
     }, 3000);
 
     return () => clearInterval(intervalId);
-  }, []);
+  }, [loadData]);
 
   // Reset to page 1 whenever filters change
   useEffect(() => {
@@ -60,14 +72,20 @@ export default function AuditLogPage() {
   startOfWeek.setDate(startOfToday.getDate() - startOfToday.getDay());
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
   const filteredLogs = auditLogs.filter((log) => {
     const matchesSearch =
-      log.notification.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      log.user.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      log.category.toLowerCase().includes(searchQuery.toLowerCase());
+      !normalizedQuery ||
+      log.notification.toLowerCase().includes(normalizedQuery) ||
+      log.user.toLowerCase().includes(normalizedQuery) ||
+      log.category.toLowerCase().includes(normalizedQuery);
 
     const matchesRole =
-      roleFilter === 'All roles' || log.role.toLowerCase() === roleFilter.toLowerCase();
+      roleFilter === 'All roles' ||
+      (roleFilter.toLowerCase() === 'admin'
+        ? isAdminRole(log.role)
+        : log.role.toLowerCase() === roleFilter.toLowerCase());
 
     let matchesDate = true;
     if (dateFilter !== 'All dates') {
@@ -86,9 +104,10 @@ export default function AuditLogPage() {
     return matchesSearch && matchesRole && matchesDate;
   });
 
-  // Pagination calculations
+  // Pagination calculations with out-of-bounds clamping
   const totalPages = Math.ceil(filteredLogs.length / itemsPerPage) || 1;
-  const startIndex = (currentPage - 1) * itemsPerPage;
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * itemsPerPage;
   const currentLogs = filteredLogs.slice(startIndex, startIndex + itemsPerPage);
 
   return (
@@ -171,7 +190,7 @@ export default function AuditLogPage() {
 
         <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-150">
+            <table className="w-full text-left border-collapse min-w-[600px]">
               <thead>
                 <tr className="border-b border-gray-100 text-[11px] font-bold text-gray-400 uppercase tracking-wider bg-gray-50/50">
                   <th className="py-3.5 px-6">Date & Time</th>
@@ -197,7 +216,7 @@ export default function AuditLogPage() {
                       <td className="py-4 px-6 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                            log.role.toLowerCase() === 'admin'
+                            isAdminRole(log.role)
                               ? 'bg-purple-50 text-purple-700 border border-purple-200/60'
                               : 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
                           }`}
@@ -261,10 +280,10 @@ export default function AuditLogPage() {
           </p>
           <div className="flex items-center space-x-2">
             <button
-              onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-              disabled={currentPage === 1}
+              onClick={() => setCurrentPage((prev) => Math.max(Math.min(prev, totalPages) - 1, 1))}
+              disabled={safePage === 1}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === 1
+                safePage === 1
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}
@@ -272,13 +291,15 @@ export default function AuditLogPage() {
               Previous
             </button>
             <span className="text-xs font-bold text-gray-700 px-2">
-              Page {currentPage} of {totalPages}
+              Page {safePage} of {totalPages}
             </span>
             <button
-              onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-              disabled={currentPage === totalPages}
+              onClick={() =>
+                setCurrentPage((prev) => Math.min(Math.min(prev, totalPages) + 1, totalPages))
+              }
+              disabled={safePage === totalPages}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
-                currentPage === totalPages
+                safePage === totalPages
                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                   : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 cursor-pointer'
               }`}
