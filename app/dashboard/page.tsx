@@ -27,7 +27,122 @@ import { fetchDashboardDataAction, updatePlantNameAction } from './actions';
 type MetricKey = 'Temperature' | 'Soil Moisture' | 'Rain' | 'Water Tank';
 type SampleWindow = '10' | '20' | 'ALL';
 
+interface ConditionTheme {
+  label: string;
+  bgClass: string;
+  ringClass: string;
+  hex: string;
+}
+
 const METRIC_KEYS: MetricKey[] = ['Temperature', 'Soil Moisture', 'Rain', 'Water Tank'];
+
+const getTemperatureCondition = (val: number): ConditionTheme => {
+  if (val < 22) {
+    return {
+      label: 'Cold',
+      bgClass: 'bg-[#0284c7]',
+      ringClass: 'ring-[#0284c7]/35',
+      hex: '#0284c7',
+    };
+  }
+  if (val <= 28) {
+    return {
+      label: 'Optimal',
+      bgClass: 'bg-[#0d9488]',
+      ringClass: 'ring-[#0d9488]/35',
+      hex: '#0d9488',
+    };
+  }
+  if (val <= 32) {
+    return {
+      label: 'Warm',
+      bgClass: 'bg-[#ea580c]',
+      ringClass: 'ring-[#ea580c]/35',
+      hex: '#ea580c',
+    };
+  }
+  return {
+    label: 'Hot',
+    bgClass: 'bg-[#dc2626]',
+    ringClass: 'ring-[#dc2626]/35',
+    hex: '#dc2626',
+  };
+};
+
+const getSoilCondition = (val: number): ConditionTheme => {
+  if (val < 30) {
+    return {
+      label: 'Dry',
+      bgClass: 'bg-[#c26d1f]',
+      ringClass: 'ring-[#c26d1f]/35',
+      hex: '#c26d1f',
+    };
+  }
+  if (val < 50) {
+    return {
+      label: 'Slightly Dry',
+      bgClass: 'bg-[#ca8a04]',
+      ringClass: 'ring-[#ca8a04]/35',
+      hex: '#ca8a04',
+    };
+  }
+  if (val <= 70) {
+    return {
+      label: 'Moist',
+      bgClass: 'bg-[#15803d]',
+      ringClass: 'ring-[#15803d]/35',
+      hex: '#15803d',
+    };
+  }
+  return {
+    label: 'Saturated',
+    bgClass: 'bg-[#0f766e]',
+    ringClass: 'ring-[#0f766e]/35',
+    hex: '#0f766e',
+  };
+};
+
+const getRainCondition = (val: number): ConditionTheme => {
+  if (val > 0) {
+    return {
+      label: 'Raining',
+      bgClass: 'bg-[#2563eb]',
+      ringClass: 'ring-[#2563eb]/35',
+      hex: '#2563eb',
+    };
+  }
+  return {
+    label: 'Sunny',
+    bgClass: 'bg-[#d97706]',
+    ringClass: 'ring-[#d97706]/35',
+    hex: '#d97706',
+  };
+};
+
+const getWaterTankCondition = (val: number): ConditionTheme => {
+  if (val < 30) {
+    return {
+      label: 'Low Tank',
+      bgClass: 'bg-[#dc2626]',
+      ringClass: 'ring-[#dc2626]/35',
+      hex: '#dc2626',
+    };
+  }
+  if (val < 40) {
+    return {
+      label: 'Getting Low',
+      bgClass: 'bg-[#d97706]',
+      ringClass: 'ring-[#d97706]/35',
+      hex: '#d97706',
+    };
+  }
+  return {
+    label: 'Full / Healthy',
+    bgClass: 'bg-[#0369a1]',
+    ringClass: 'ring-[#0369a1]/35',
+    hex: '#0369a1',
+  };
+};
 
 const metricConfig: Record<
   MetricKey,
@@ -39,10 +154,11 @@ const metricConfig: Record<
     tickFormatter: (val: number) => string;
     dataKey: string;
     getDescriptive: (val: number) => string;
+    getCondition: (val: number) => ConditionTheme;
   }
 > = {
   Temperature: {
-    color: '#b92b27',
+    color: '#0284c7',
     unit: '°C',
     domain: [
       (dataMin: number) => Math.floor(dataMin - 2),
@@ -51,33 +167,37 @@ const metricConfig: Record<
     tickFormatter: (val: number) => `${val}°`,
     dataKey: 'temperature',
     getDescriptive: getDescriptiveTemperature,
+    getCondition: getTemperatureCondition,
   },
   'Soil Moisture': {
-    color: '#d9822b',
+    color: '#c26d1f',
     unit: '%',
     domain: [0, 100],
     ticks: [0, 25, 50, 75, 100],
     tickFormatter: (val: number) => `${val}%`,
     dataKey: 'soil',
     getDescriptive: getDescriptiveSoilMoisture,
+    getCondition: getSoilCondition,
   },
   Rain: {
-    color: '#3b4cb8',
+    color: '#2563eb',
     unit: '',
     domain: [0, 1],
     ticks: [0, 1],
     tickFormatter: (val: number) => (val === 1 ? 'Raining' : 'Sunny'),
     dataKey: 'rain',
     getDescriptive: getDescriptiveRain,
+    getCondition: getRainCondition,
   },
   'Water Tank': {
-    color: '#788475',
+    color: '#0369a1',
     unit: '%',
     domain: [0, 100],
     ticks: [0, 25, 50, 75, 100],
     tickFormatter: (val: number) => `${val}%`,
     dataKey: 'water_lvl',
     getDescriptive: getDescriptiveWaterLevel,
+    getCondition: getWaterTankCondition,
   },
 };
 
@@ -227,15 +347,28 @@ export default function DashboardPage() {
     setIsEditingName(false);
   };
 
+  // Condition-based themes computed from live parameter readings
+  const tempCondition = getTemperatureCondition(latestStats.temperature);
+  const soilCondition = getSoilCondition(latestStats.soil);
+  const rainCondition = getRainCondition(latestStats.rain);
+  const waterCondition = getWaterTankCondition(latestStats.water_lvl);
+
+  const conditionMap: Record<MetricKey, ConditionTheme> = {
+    Temperature: tempCondition,
+    'Soil Moisture': soilCondition,
+    Rain: rainCondition,
+    'Water Tank': waterCondition,
+  };
+
   const activeConfig = metricConfig[metricFilter];
   const {
-    color: graphColor,
     unit: graphUnit,
     domain: graphDomain,
     ticks: graphTicks,
     tickFormatter,
     getDescriptive,
   } = activeConfig;
+  const graphColor = conditionMap[metricFilter].hex;
 
   // Format the anchor timestamp from the latest EnvParam reading
   const latestReadingLabel = useMemo(() => {
@@ -432,7 +565,7 @@ export default function DashboardPage() {
     const isRainMetric = metricFilter === 'Rain';
     const isWet = isRainMetric && rawVal === 1;
 
-    const dotColor = isRainMetric ? (isWet ? '#3b4cb8' : '#f59e0b') : graphColor;
+    const dotColor = isRainMetric ? (isWet ? '#2563eb' : '#d97706') : graphColor;
     const formattedStat = isRainMetric
       ? isWet
         ? 'Raining'
@@ -456,7 +589,7 @@ export default function DashboardPage() {
         {isRainMetric && (
           <p
             className="text-[11px] font-semibold pt-1 border-t border-gray-100"
-            style={{ color: isWet ? '#3b4cb8' : '#d97706' }}
+            style={{ color: isWet ? '#2563eb' : '#d97706' }}
           >
             {typeof point?.intervalSeconds === 'number' && point.intervalSeconds > 0
               ? `${isWet ? 'Rain' : 'Sun'} interval: ${formatDuration(point.intervalSeconds)}`
@@ -535,16 +668,16 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Interactive Contextual SVG Metric Cards */}
+      {/* Interactive Contextual SVG Metric Cards (Condition-Driven Colors) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
         {/* 1. TEMPERATURE CARD */}
         <button
           type="button"
           onClick={() => handleSelectMetric('Temperature')}
           aria-pressed={metricFilter === 'Temperature'}
-          className={`relative text-left bg-[#b92b27] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all cursor-pointer ${
+          className={`relative text-left ${tempCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
             metricFilter === 'Temperature'
-              ? 'ring-4 ring-[#b92b27]/35 scale-[1.01]'
+              ? `ring-4 ${tempCondition.ringClass} scale-[1.01]`
               : 'opacity-90 hover:opacity-100'
           }`}
         >
@@ -586,7 +719,14 @@ export default function DashboardPage() {
           </svg>
 
           <div className="relative z-10 flex items-center justify-between w-full">
-            <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {tempCondition.label}
+                </span>
+              )}
+            </div>
             <Image
               src="/assets/temperature.svg"
               alt=""
@@ -605,9 +745,9 @@ export default function DashboardPage() {
           type="button"
           onClick={() => handleSelectMetric('Soil Moisture')}
           aria-pressed={metricFilter === 'Soil Moisture'}
-          className={`relative text-left bg-[#d9822b] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all cursor-pointer ${
+          className={`relative text-left ${soilCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
             metricFilter === 'Soil Moisture'
-              ? 'ring-4 ring-[#d9822b]/35 scale-[1.01]'
+              ? `ring-4 ${soilCondition.ringClass} scale-[1.01]`
               : 'opacity-90 hover:opacity-100'
           }`}
         >
@@ -628,7 +768,14 @@ export default function DashboardPage() {
           </svg>
 
           <div className="relative z-10 flex items-center justify-between w-full">
-            <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {soilCondition.label}
+                </span>
+              )}
+            </div>
             <Image
               src="/assets/soil-moisture.svg"
               alt=""
@@ -647,9 +794,9 @@ export default function DashboardPage() {
           type="button"
           onClick={() => handleSelectMetric('Rain')}
           aria-pressed={metricFilter === 'Rain'}
-          className={`relative text-left bg-[#3b4cb8] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all cursor-pointer ${
+          className={`relative text-left ${rainCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
             metricFilter === 'Rain'
-              ? 'ring-4 ring-[#3b4cb8]/35 scale-[1.01]'
+              ? `ring-4 ${rainCondition.ringClass} scale-[1.01]`
               : 'opacity-90 hover:opacity-100'
           }`}
         >
@@ -695,7 +842,14 @@ export default function DashboardPage() {
           </svg>
 
           <div className="relative z-10 flex items-center justify-between w-full">
-            <span className="text-xs font-medium uppercase opacity-95">Rain</span>
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Rain</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {rainCondition.label}
+                </span>
+              )}
+            </div>
             <Image
               src={isRaining ? '/assets/rain.svg' : '/assets/sun.svg'}
               alt=""
@@ -714,9 +868,9 @@ export default function DashboardPage() {
           type="button"
           onClick={() => handleSelectMetric('Water Tank')}
           aria-pressed={metricFilter === 'Water Tank'}
-          className={`relative text-left bg-[#788475] text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all cursor-pointer ${
+          className={`relative text-left ${waterCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
             metricFilter === 'Water Tank'
-              ? 'ring-4 ring-[#788475]/35 scale-[1.01]'
+              ? `ring-4 ${waterCondition.ringClass} scale-[1.01]`
               : 'opacity-90 hover:opacity-100'
           }`}
         >
@@ -751,7 +905,14 @@ export default function DashboardPage() {
           </svg>
 
           <div className="relative z-10 flex items-center justify-between w-full">
-            <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {waterCondition.label}
+                </span>
+              )}
+            </div>
             <Image
               src="/assets/water-tank.svg"
               alt=""
@@ -813,7 +974,7 @@ export default function DashboardPage() {
             >
               {METRIC_KEYS.map((key) => {
                 const isActive = metricFilter === key;
-                const itemColor = metricConfig[key].color;
+                const itemColor = conditionMap[key].hex;
                 return (
                   <button
                     key={key}
@@ -877,10 +1038,10 @@ export default function DashboardPage() {
                       <span className="text-[11px] font-semibold text-blue-700/80 uppercase tracking-wider">
                         Rain Duration
                       </span>
-                      <span className="w-2 h-2 rounded-full bg-[#3b4cb8]" />
+                      <span className="w-2 h-2 rounded-full bg-[#2563eb]" />
                     </div>
                     <div className="mt-1 flex items-baseline space-x-2">
-                      <span className="text-lg sm:text-xl font-extrabold text-[#3b4cb8]">
+                      <span className="text-lg sm:text-xl font-extrabold text-[#2563eb]">
                         {chartSummary.hasDurationData
                           ? formatDuration(chartSummary.rainSeconds)
                           : `${chartSummary.rainyReadings} reading${
@@ -900,7 +1061,7 @@ export default function DashboardPage() {
                       <span className="text-[11px] font-semibold text-amber-700/80 uppercase tracking-wider">
                         Sun Duration
                       </span>
-                      <span className="w-2 h-2 rounded-full bg-[#f59e0b]" />
+                      <span className="w-2 h-2 rounded-full bg-[#d97706]" />
                     </div>
                     <div className="mt-1 flex items-baseline space-x-2">
                       <span className="text-lg sm:text-xl font-extrabold text-amber-600">
@@ -926,7 +1087,7 @@ export default function DashboardPage() {
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                           chartSummary.latestIsRaining
-                            ? 'bg-blue-100 text-[#3b4cb8]'
+                            ? 'bg-blue-100 text-[#2563eb]'
                             : 'bg-amber-100 text-amber-700'
                         }`}
                       >
@@ -938,7 +1099,7 @@ export default function DashboardPage() {
                         {chartSummary.rainEpisodes}{' '}
                         {chartSummary.rainEpisodes === 1 ? 'shower' : 'showers'}
                       </span>
-                      <span className="text-xs font-semibold text-[#3b4cb8]">
+                      <span className="text-xs font-semibold text-[#2563eb]">
                         ({chartSummary.rainFrequencyPct}% of{' '}
                         {chartSummary.hasDurationData ? 'time' : 'readings'})
                       </span>
@@ -950,11 +1111,11 @@ export default function DashboardPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
                   <div className="flex items-center space-x-4">
                     <span className="inline-flex items-center space-x-1.5 font-medium">
-                      <span className="w-3 h-2.5 rounded-xs bg-[#3b4cb8]/25 border border-[#3b4cb8]" />
+                      <span className="w-3 h-2.5 rounded-xs bg-[#2563eb]/25 border border-[#2563eb]" />
                       <span>Rain interval</span>
                     </span>
                     <span className="inline-flex items-center space-x-1.5 font-medium">
-                      <span className="w-3 h-2.5 rounded-xs bg-[#f59e0b]/25 border border-[#f59e0b]" />
+                      <span className="w-3 h-2.5 rounded-xs bg-[#d97706]/25 border border-[#d97706]" />
                       <span>Sunny interval</span>
                     </span>
                   </div>
@@ -1014,8 +1175,8 @@ export default function DashboardPage() {
                 >
                   <defs>
                     <linearGradient id="rainStateGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#3b4cb8" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#3b4cb8" stopOpacity={0.04} />
+                      <stop offset="5%" stopColor="#2563eb" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#2563eb" stopOpacity={0.04} />
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
@@ -1029,14 +1190,14 @@ export default function DashboardPage() {
                         key={`interval-band-${idx}`}
                         x1={point.time}
                         x2={point.nextTime}
-                        fill={isWet ? '#3b4cb8' : '#f59e0b'}
+                        fill={isWet ? '#2563eb' : '#d97706'}
                         fillOpacity={isWet ? 0.12 : 0.08}
                         ifOverflow="extendDomain"
                       />
                     );
                   })}
 
-                  <ReferenceLine y={1} stroke="#c7d2fe" strokeDasharray="4 4" />
+                  <ReferenceLine y={1} stroke="#bfdbfe" strokeDasharray="4 4" />
                   <ReferenceLine y={0} stroke="#fde68a" strokeDasharray="4 4" />
                   <XAxis
                     dataKey="time"
@@ -1062,7 +1223,7 @@ export default function DashboardPage() {
                   <Area
                     type="stepAfter"
                     dataKey="value"
-                    stroke="#3b4cb8"
+                    stroke="#2563eb"
                     strokeWidth={2.5}
                     fillOpacity={1}
                     fill="url(#rainStateGradient)"
@@ -1076,7 +1237,7 @@ export default function DashboardPage() {
                           cx={cx}
                           cy={cy}
                           r={isWet ? 5 : 4}
-                          fill={isWet ? '#3b4cb8' : '#f59e0b'}
+                          fill={isWet ? '#2563eb' : '#d97706'}
                           stroke="#ffffff"
                           strokeWidth={1.75}
                         />
@@ -1084,7 +1245,7 @@ export default function DashboardPage() {
                     }}
                     activeDot={{
                       r: 6,
-                      fill: '#3b4cb8',
+                      fill: '#2563eb',
                       stroke: '#ffffff',
                       strokeWidth: 2,
                     }}
