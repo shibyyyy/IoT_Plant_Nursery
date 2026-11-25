@@ -22,7 +22,11 @@ import {
   getDescriptiveRain,
   getDescriptiveWaterLevel,
 } from './SettingsContext';
-import { fetchDashboardDataAction, updatePlantNameAction } from './actions';
+import {
+  fetchDashboardDataAction,
+  updatePlantNameAction,
+  refreshSessionActivityAction,
+} from './actions';
 
 type MetricKey = 'Temperature' | 'Soil Moisture' | 'Rain' | 'Water Tank';
 type SampleWindow = '10' | '20' | 'ALL';
@@ -33,6 +37,9 @@ interface ConditionTheme {
   ringClass: string;
   hex: string;
 }
+
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const ACTIVITY_PING_THROTTLE_MS = 30 * 1000;
 
 const METRIC_KEYS: MetricKey[] = ['Temperature', 'Soil Moisture', 'Rain', 'Water Tank'];
 
@@ -249,6 +256,7 @@ export default function DashboardPage() {
   const [isMounted, setIsMounted] = useState(false);
   const [loadingDb, setLoadingDb] = useState(true);
   const [isSwitchingMetric, setIsSwitchingMetric] = useState(false);
+  const [showExpiredPopup, setShowExpiredPopup] = useState(false);
 
   const [username, setUsername] = useState('Loading...');
   const [nurseryName, setNurseryName] = useState('Letsugas');
@@ -280,6 +288,9 @@ export default function DashboardPage() {
   const [tempName, setTempName] = useState('Letsugas');
 
   const isFetchingRef = useRef(false);
+  const isSessionExpiredRef = useRef(false);
+  const lastUserActivityRef = useRef<number>(Date.now());
+  const lastActivityPingRef = useRef<number>(Date.now());
 
   const handleSelectMetric = (nextMetric: MetricKey) => {
     if (nextMetric === metricFilter) return;
@@ -288,10 +299,68 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
+    const triggerExpiredSession = () => {
+      if (isSessionExpiredRef.current) return;
+      isSessionExpiredRef.current = true;
+      setShowExpiredPopup(true);
+    };
+
+    const handleUserActivity = () => {
+      if (isSessionExpiredRef.current) return;
+      const now = Date.now();
+
+      if (now - lastUserActivityRef.current >= SESSION_IDLE_TIMEOUT_MS) {
+        triggerExpiredSession();
+        return;
+      }
+
+      lastUserActivityRef.current = now;
+
+      if (now - lastActivityPingRef.current >= ACTIVITY_PING_THROTTLE_MS) {
+        lastActivityPingRef.current = now;
+        refreshSessionActivityAction()
+          .then((res) => {
+            if (res?.expired) {
+              triggerExpiredSession();
+            } else if (res?.unauthenticated && !isSessionExpiredRef.current) {
+              isSessionExpiredRef.current = true;
+              window.location.replace('/');
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    const idleCheckInterval = setInterval(() => {
+      if (Date.now() - lastUserActivityRef.current >= SESSION_IDLE_TIMEOUT_MS) {
+        triggerExpiredSession();
+      }
+    }, 5000);
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'scroll',
+      'touchstart',
+    ];
+    activityEvents.forEach((eventName) => {
+      window.addEventListener(eventName, handleUserActivity, { passive: true });
+    });
+
+    return () => {
+      clearInterval(idleCheckInterval);
+      activityEvents.forEach((eventName) => {
+        window.removeEventListener(eventName, handleUserActivity);
+      });
+    };
+  }, []);
+
+  useEffect(() => {
     setIsMounted(true);
 
     async function loadData() {
-      if (isFetchingRef.current) return;
+      if (isFetchingRef.current || isSessionExpiredRef.current) return;
       isFetchingRef.current = true;
 
       try {
@@ -602,6 +671,58 @@ export default function DashboardPage() {
 
   return (
     <main className="p-4 sm:p-8 space-y-6 sm:space-y-8 flex-1">
+      {/* SESSION EXPIRED NOTICE POP-UP */}
+      {showExpiredPopup && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dashboard-expired-notice-title"
+          className="fixed inset-0 z-100 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-md bg-white border border-gray-100 rounded-2xl shadow-2xl p-5 sm:p-6 space-y-5">
+            <div className="flex items-start space-x-3.5">
+              <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center shrink-0">
+                <svg
+                  className="w-5 h-5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={2.2}
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+              </div>
+              <div className="space-y-1">
+                <h2
+                  id="dashboard-expired-notice-title"
+                  className="text-base sm:text-lg font-extrabold text-gray-900"
+                >
+                  Session Expired
+                </h2>
+                <p className="text-xs sm:text-sm text-gray-600 leading-relaxed">
+                  Your session has expired after a minute of inactivity. Please log in again to
+                  continue.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => window.location.replace('/?expired=1')}
+                className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#1da055] text-white hover:bg-[#178746] transition-colors shadow-xs cursor-pointer"
+              >
+                OK, Back to Login
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">{username}</h1>

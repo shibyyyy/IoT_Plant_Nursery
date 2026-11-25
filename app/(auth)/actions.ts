@@ -8,6 +8,8 @@ import { cookies, headers } from 'next/headers';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 
+const SESSION_IDLE_TIMEOUT_SECONDS = 1 * 60;
+
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseKey =
   process.env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -94,7 +96,16 @@ export async function loginAction(prevState: any, formData: FormData) {
       sameSite: 'lax',
       secure: process.env.NODE_ENV === 'production',
       path: '/',
-      maxAge: 60 * 60 * 24,
+      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
+    });
+    cookieStore.set({
+      name: 'sproutly_last_active',
+      value: String(Date.now()),
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
     });
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
@@ -118,6 +129,7 @@ export async function logoutAction() {
   }
 
   cookieStore.delete('sproutly_session');
+  cookieStore.delete('sproutly_last_active');
   redirect('/');
 }
 

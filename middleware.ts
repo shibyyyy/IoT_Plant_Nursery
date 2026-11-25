@@ -2,6 +2,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
+const SESSION_IDLE_TIMEOUT_MS = 1 * 60 * 1000;
+
 export async function middleware(request: NextRequest) {
   // Allow Server Action RPC calls to pass through so they return a valid Flight payload
   if (request.headers.get('next-action')) {
@@ -9,11 +11,20 @@ export async function middleware(request: NextRequest) {
   }
 
   const sessionCookie = request.cookies.get('sproutly_session');
+  const lastActiveCookie = request.cookies.get('sproutly_last_active');
   const { pathname } = new URL(request.url);
 
   if (pathname.startsWith('/dashboard')) {
     if (!sessionCookie?.value) {
       return NextResponse.redirect(new URL('/', request.url));
+    }
+
+    const lastActiveMs = Number(lastActiveCookie?.value);
+    if (!Number.isFinite(lastActiveMs) || Date.now() - lastActiveMs > SESSION_IDLE_TIMEOUT_MS) {
+      const expiredRedirect = NextResponse.redirect(new URL('/?expired=1', request.url));
+      expiredRedirect.cookies.delete('sproutly_session');
+      expiredRedirect.cookies.delete('sproutly_last_active');
+      return expiredRedirect;
     }
 
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -45,6 +56,7 @@ export async function middleware(request: NextRequest) {
           if (!user || ['deactivated', 'inactive'].includes(statusLower)) {
             const redirectResponse = NextResponse.redirect(new URL('/', request.url));
             redirectResponse.cookies.delete('sproutly_session');
+            redirectResponse.cookies.delete('sproutly_last_active');
             return redirectResponse;
           }
         }

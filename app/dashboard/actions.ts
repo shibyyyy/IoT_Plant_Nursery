@@ -4,6 +4,9 @@
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 
+const SESSION_IDLE_TIMEOUT_SECONDS = 1 * 60;
+const SESSION_IDLE_TIMEOUT_MS = SESSION_IDLE_TIMEOUT_SECONDS * 1000;
+
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
   const supabaseKey =
@@ -219,14 +222,74 @@ export async function updatePlantNameAction(newPlant: string) {
   }
 }
 
+export async function refreshSessionActivityAction() {
+  try {
+    const cookieStore = await cookies();
+    const loggedInUsername = cookieStore.get('sproutly_session')?.value;
+    const lastActiveCookie = cookieStore.get('sproutly_last_active')?.value;
+
+    if (!loggedInUsername) {
+      return { success: false, unauthenticated: true };
+    }
+
+    const lastActiveMs = Number(lastActiveCookie);
+    if (!Number.isFinite(lastActiveMs) || Date.now() - lastActiveMs > SESSION_IDLE_TIMEOUT_MS) {
+      cookieStore.delete('sproutly_session');
+      cookieStore.delete('sproutly_last_active');
+      const supabase = getSupabase();
+      await supabase
+        .from('UserAcc')
+        .update({ last_seen: null })
+        .ilike('username', loggedInUsername);
+      return { success: false, expired: true };
+    }
+
+    cookieStore.set({
+      name: 'sproutly_session',
+      value: loggedInUsername,
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
+    });
+    cookieStore.set({
+      name: 'sproutly_last_active',
+      value: String(Date.now()),
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
+    });
+
+    return { success: true };
+  } catch (err) {
+    console.error('Session activity refresh error:', err);
+    return { success: false };
+  }
+}
+
 export async function fetchLayoutUserDataAction() {
   try {
     const cookieStore = await cookies();
     const loggedInUsername = cookieStore.get('sproutly_session')?.value;
+    const lastActiveCookie = cookieStore.get('sproutly_last_active')?.value;
     const supabase = getSupabase();
 
     if (!loggedInUsername) {
       return { success: false, unauthenticated: true };
+    }
+
+    const lastActiveMs = Number(lastActiveCookie);
+    if (!Number.isFinite(lastActiveMs) || Date.now() - lastActiveMs > SESSION_IDLE_TIMEOUT_MS) {
+      cookieStore.delete('sproutly_session');
+      cookieStore.delete('sproutly_last_active');
+      await supabase
+        .from('UserAcc')
+        .update({ last_seen: null })
+        .ilike('username', loggedInUsername);
+      return { success: false, expired: true };
     }
 
     const { data, error } = await supabase
@@ -242,6 +305,7 @@ export async function fetchLayoutUserDataAction() {
     const statusLower = (data?.status || 'Active').toLowerCase();
     if (!data || ['deactivated', 'inactive'].includes(statusLower)) {
       cookieStore.delete('sproutly_session');
+      cookieStore.delete('sproutly_last_active');
       return { success: false, deactivated: true };
     }
 

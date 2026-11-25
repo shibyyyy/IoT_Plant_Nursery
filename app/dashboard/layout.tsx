@@ -8,7 +8,10 @@ import { usePathname } from 'next/navigation';
 import { SettingsProvider } from './SettingsContext';
 import { supabase as supabaseClient } from '../../utils/supabase';
 import { logoutAction } from '../(auth)/actions';
-import { fetchLayoutUserDataAction } from './actions';
+import { fetchLayoutUserDataAction, refreshSessionActivityAction } from './actions';
+
+const SESSION_IDLE_TIMEOUT_MS = 1 * 60 * 1000;
+const ACTIVITY_PING_THROTTLE_MS = 30 * 1000;
 
 interface NotificationItem {
   NotifID: number;
@@ -23,6 +26,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showDeactivatedPopup, setShowDeactivatedPopup] = useState(false);
+  const [showExpiredPopup, setShowExpiredPopup] = useState(false);
   const [currentDate, setCurrentDate] = useState('');
 
   const [userRole, setUserRole] = useState<string>('Staff');
@@ -35,18 +39,66 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const notificationRef = useRef<HTMLDivElement>(null);
   const isFetchingRef = useRef(false);
   const isLoggingOutRef = useRef(false);
+  const lastUserActivityRef = useRef<number>(Date.now());
+  const lastActivityPingRef = useRef<number>(Date.now());
 
   useEffect(() => {
     setCurrentDate(
       new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
     );
 
+    const triggerExpiredSession = () => {
+      if (isLoggingOutRef.current) return;
+      isLoggingOutRef.current = true;
+      setShowNotifications(false);
+      setIsMobileMenuOpen(false);
+      setShowExpiredPopup(true);
+    };
+
+    const handleUserActivity = () => {
+      if (isLoggingOutRef.current) return;
+      const now = Date.now();
+
+      if (now - lastUserActivityRef.current >= SESSION_IDLE_TIMEOUT_MS) {
+        triggerExpiredSession();
+        return;
+      }
+
+      lastUserActivityRef.current = now;
+
+      if (now - lastActivityPingRef.current >= ACTIVITY_PING_THROTTLE_MS) {
+        lastActivityPingRef.current = now;
+        refreshSessionActivityAction()
+          .then((res) => {
+            if (res?.expired) {
+              triggerExpiredSession();
+            } else if (res?.unauthenticated && !isLoggingOutRef.current) {
+              isLoggingOutRef.current = true;
+              window.location.replace('/');
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
     async function fetchUserDataAndNotifications() {
       if (isFetchingRef.current || isLoggingOutRef.current) return;
+
+      if (Date.now() - lastUserActivityRef.current >= SESSION_IDLE_TIMEOUT_MS) {
+        triggerExpiredSession();
+        return;
+      }
+
       isFetchingRef.current = true;
 
       try {
         const layoutData = await fetchLayoutUserDataAction();
+
+        // Show session expired pop-up immediately after 30 minutes of inactivity
+        if (layoutData.expired) {
+          triggerExpiredSession();
+          return;
+        }
 
         // Show deactivated notice pop-up immediately when status turns Deactivated
         if (layoutData.deactivated) {
@@ -117,12 +169,26 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }
     };
 
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'scroll',
+      'touchstart',
+    ];
+    activityEvents.forEach((eventName) => {
+      window.addEventListener(eventName, handleUserActivity, { passive: true });
+    });
+
     window.addEventListener('focus', handleFocus);
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('touchstart', handleClickOutside);
 
     return () => {
       clearInterval(intervalId);
+      activityEvents.forEach((eventName) => {
+        window.removeEventListener(eventName, handleUserActivity);
+      });
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('touchstart', handleClickOutside);
@@ -184,6 +250,58 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   return (
     <SettingsProvider>
       <div className="min-h-screen bg-gray-50/50 text-black font-sans flex relative">
+        {/* SESSION EXPIRED NOTICE POP-UP */}
+        {showExpiredPopup && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="expired-notice-title"
+            className="fixed inset-0 z-100 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+          >
+            <div className="w-full max-w-md bg-white border border-gray-100 rounded-2xl shadow-2xl p-6 space-y-5">
+              <div className="flex items-start space-x-3.5">
+                <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center shrink-0">
+                  <svg
+                    className="w-5 h-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                    />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <h2
+                    id="expired-notice-title"
+                    className="text-base sm:text-lg font-extrabold text-gray-900"
+                  >
+                    Session Expired
+                  </h2>
+                  <p className="text-xs sm:text-sm text-gray-600 leading-relaxed">
+                    Your session has expired after 30 minutes of inactivity. Please log in again to
+                    continue.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => window.location.replace('/?expired=1')}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#1da055] text-white hover:bg-[#178746] transition-colors shadow-xs cursor-pointer"
+                >
+                  OK, Back to Login
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ACCOUNT DEACTIVATED NOTICE POP-UP */}
         {showDeactivatedPopup && (
           <div
