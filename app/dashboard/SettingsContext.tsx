@@ -106,8 +106,8 @@ export function getDescriptiveSoilMoisture(soil: number): string {
   return 'Sobra ang tubig'; 
 }
 
-export function getDescriptiveRain(isRaining: number): string {
-  return isRaining === 1 ? 'Naulan' : 'Maaraw';
+export function getDescriptiveSunlight(hasSunlight: number): string {
+  return hasSunlight > 0 ? 'Maaraw' : 'Makulimlim';
 }
 
 export function getDescriptiveWaterLevel(waterLevel: number): string {

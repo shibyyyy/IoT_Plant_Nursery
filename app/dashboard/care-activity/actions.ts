@@ -2,10 +2,7 @@
 'use server';
 
 import { createClient } from '@supabase/supabase-js';
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseKey);
+import { getSavedEsp32LinkAction } from '../actions';
 
 const avatarColors = [
   'bg-[#6fe6ff]',
@@ -15,20 +12,79 @@ const avatarColors = [
   'bg-[#ffd166]',
 ];
 
+const getSupabase = () => {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error('Missing Supabase server configuration.');
+  }
+  return createClient(supabaseUrl, supabaseKey);
+};
+
 export async function fetchCareActivitiesAction() {
   try {
-    // 1. Fetch CareAct rows ordered by latest
-    const { data: careActs, error: careError } = await supabase
+    const savedRes = await getSavedEsp32LinkAction();
+    const rawDeviceId = savedRes?.success ? savedRes.savedDevice?.deviceId ?? null : null;
+    const activeDeviceId = typeof rawDeviceId === 'string' ? rawDeviceId.trim() : null;
+    const activeDeviceName = savedRes?.success ? savedRes.savedDevice?.name ?? null : null;
+
+    if (!activeDeviceId) {
+      return {
+        success: true,
+        hasConnectedDevice: false,
+        activeDeviceId: null,
+        activeDeviceName: null,
+        plantName: null,
+        activities: [],
+        users: [],
+      };
+    }
+
+    const supabase = getSupabase();
+
+    // Resolve the current plant name associated with the connected device
+    let plantName: string | null = null;
+    if (activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
+      const { data: latestEnv } = await supabase
+        .from('EnvParam')
+        .select('plant')
+        .eq('device_id', activeDeviceId)
+        .not('plant', 'is', null)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      plantName = latestEnv?.plant || null;
+    }
+
+    // 1. Fetch CareAct entity rows filtered by the active device_id
+    let careQuery = supabase
       .from('CareAct')
       .select('*')
       .order('created_at', { ascending: false });
 
-    if (careError || !careActs) {
-      console.error('Error fetching CareAct:', careError);
-      return { success: false, activities: [], users: [] };
+    if (activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
+      careQuery = careQuery.eq('device_id', activeDeviceId);
     }
 
-    // 2. Fetch UserAcc rows matching your exact schema columns (AccID, username, email, role, profile)
+    const { data: careActs, error: careError } = await careQuery;
+
+    if (careError || !careActs) {
+      console.error('Error fetching CareAct:', careError);
+      return {
+        success: false,
+        error: careError?.message || 'Failed to load CareAct records.',
+        hasConnectedDevice: true,
+        activeDeviceId,
+        activeDeviceName,
+        plantName,
+        activities: [],
+        users: [],
+      };
+    }
+
+    // 2. Fetch UserAcc rows matching schema columns (AccID, username, profile)
     const { data: usersData, error: userError } = await supabase
       .from('UserAcc')
       .select('AccID, username, profile');
@@ -37,11 +93,10 @@ export async function fetchCareActivitiesAction() {
       console.error('Error fetching UserAcc:', userError);
     }
 
-    // Create a lookup map using AccID
-    const userMap = new Map();
+    const userMap = new Map<number, { username: string; image: string | null }>();
     if (usersData) {
       usersData.forEach((u: any) => {
-        if (u.AccID !== undefined) {
+        if (u.AccID !== undefined && u.AccID !== null) {
           userMap.set(Number(u.AccID), {
             username: u.username || `User #${u.AccID}`,
             image: u.profile || null,
@@ -53,8 +108,13 @@ export async function fetchCareActivitiesAction() {
     const formattedActivities = careActs.map((item: any, index: number) => {
       const dateObj = new Date(item.created_at);
       const timeStr = isNaN(dateObj.getTime())
-        ? item.created_at
-        : dateObj.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) +
+        ? item.created_at || 'Unknown date'
+        : dateObj.toLocaleDateString('en-US', {
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          }) +
           ' - ' +
           dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
@@ -63,21 +123,41 @@ export async function fetchCareActivitiesAction() {
       const userImage = userInfo?.image || null;
 
       return {
-        id: item.id || item.CareActID,
+        id: item.CareActID ?? item.id ?? item.careact_id ?? `care-${index}`,
+        accId: item.AccID ?? null,
         user: username,
-        userImage: userImage,
+        userImage,
         description: item.desc || 'No description provided',
         datetime: timeStr,
         rawDate: item.created_at,
+        deviceId: item.device_id ?? activeDeviceId,
+        plantName,
         color: avatarColors[index % avatarColors.length],
       };
     });
 
     const uniqueUsers = Array.from(new Set(formattedActivities.map((a: any) => a.user))) as string[];
 
-    return { success: true, activities: formattedActivities, users: uniqueUsers };
-  } catch (err) {
+    return {
+      success: true,
+      hasConnectedDevice: true,
+      activeDeviceId,
+      activeDeviceName,
+      plantName,
+      activities: formattedActivities,
+      users: uniqueUsers,
+    };
+  } catch (err: any) {
     console.error('Unexpected error fetching care activities:', err);
-    return { success: false, activities: [], users: [] };
+    return {
+      success: false,
+      error: err?.message || 'Unexpected error fetching care activities.',
+      hasConnectedDevice: false,
+      activeDeviceId: null,
+      activeDeviceName: null,
+      plantName: null,
+      activities: [],
+      users: [],
+    };
   }
 }

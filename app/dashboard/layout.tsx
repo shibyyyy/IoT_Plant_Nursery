@@ -8,10 +8,16 @@ import { usePathname } from 'next/navigation';
 import { SettingsProvider } from './SettingsContext';
 import { supabase as supabaseClient } from '../../utils/supabase';
 import { logoutAction } from '../(auth)/actions';
-import { fetchLayoutUserDataAction, refreshSessionActivityAction } from './actions';
+import {
+  fetchLayoutUserDataAction,
+  refreshSessionActivityAction,
+  disconnectEsp32DeviceAction,
+  getSavedEsp32LinkAction,
+} from './actions';
 
-const SESSION_IDLE_TIMEOUT_MS = 1 * 60 * 1000;
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const ACTIVITY_PING_THROTTLE_MS = 30 * 1000;
+const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
 
 interface NotificationItem {
   NotifID: number;
@@ -19,6 +25,29 @@ interface NotificationItem {
   desc: string;
   AccID: number;
   isRead: boolean;
+}
+
+function clearClientConnectedDeviceCookie() {
+  if (typeof document !== 'undefined') {
+    document.cookie = 'sproutly_connected_device=; path=/; max-age=0; SameSite=Lax';
+  }
+}
+
+function readClientConnectedDeviceId(): string | null {
+  if (typeof document === 'undefined') return null;
+  const match = document.cookie
+    .split('; ')
+    .find((row) => row.startsWith('sproutly_connected_device='));
+  if (!match) return null;
+  try {
+    const raw = decodeURIComponent(match.split('=').slice(1).join('='));
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.deviceId === 'string' && parsed.deviceId.trim()
+      ? parsed.deviceId.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -33,23 +62,114 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [userName, setUserName] = useState<string>('Staff');
   const [userProfile, setUserProfile] = useState<string | null>(null);
 
+  const [connectedDeviceId, setConnectedDeviceId] = useState<string | null>(null);
+  const [liveBattery, setLiveBattery] = useState<{
+    percent: number;
+    hasReading: boolean;
+  }>({
+    percent: 0,
+    hasReading: false,
+  });
+
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
 
   const notificationRef = useRef<HTMLDivElement>(null);
   const isFetchingRef = useRef(false);
   const isLoggingOutRef = useRef(false);
+  const markingReadIdsRef = useRef<Set<number>>(new Set());
   const lastUserActivityRef = useRef<number>(Date.now());
   const lastActivityPingRef = useRef<number>(Date.now());
+  const connectedDeviceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    connectedDeviceIdRef.current = connectedDeviceId;
+    if (!connectedDeviceId) {
+      setLiveBattery({ percent: 0, hasReading: false });
+    }
+  }, [connectedDeviceId]);
+
+  // Subscribe to real-time 'battery-live' broadcasts across every dashboard panel
+  useEffect(() => {
+    const channel = supabaseClient.channel(REALTIME_DISCOVERY_CHANNEL);
+
+    channel
+      .on('broadcast', { event: 'battery-live' }, ({ payload }) => {
+        if (!payload) return;
+        const incomingId = String(payload.deviceId || '').trim();
+        const currentId = connectedDeviceIdRef.current;
+
+        if (!currentId || incomingId === currentId) {
+          const pct = Math.min(Math.max(Math.round(Number(payload.battery ?? 0)), 0), 100);
+          setLiveBattery({
+            percent: Number.isFinite(pct) ? pct : 0,
+            hasReading: true,
+          });
+        }
+      })
+      .subscribe();
+
+    return () => {
+      supabaseClient.removeChannel(channel);
+    };
+  }, []);
+
+  // Keep connected device state synchronized across panels and connect/disconnect events
+  useEffect(() => {
+    const syncConnectedDevice = async () => {
+      if (isLoggingOutRef.current) return;
+      const cookieDeviceId = readClientConnectedDeviceId();
+      if (cookieDeviceId) {
+        setConnectedDeviceId(cookieDeviceId);
+      }
+
+      try {
+        const res = await getSavedEsp32LinkAction();
+        if (res.success) {
+          setConnectedDeviceId(res.savedDevice?.deviceId || null);
+        }
+      } catch {
+        if (!cookieDeviceId) {
+          setConnectedDeviceId(null);
+        }
+      }
+    };
+
+    const handleDeviceChanged = (event: Event) => {
+      const customEvent = event as CustomEvent<{ deviceId?: string } | null>;
+      const nextId = customEvent.detail?.deviceId?.trim() || null;
+      setConnectedDeviceId(nextId);
+      if (!nextId) {
+        setLiveBattery({ percent: 0, hasReading: false });
+      }
+    };
+
+    syncConnectedDevice();
+    window.addEventListener('sproutly:device-changed', handleDeviceChanged);
+    window.addEventListener('focus', syncConnectedDevice);
+
+    return () => {
+      window.removeEventListener('sproutly:device-changed', handleDeviceChanged);
+      window.removeEventListener('focus', syncConnectedDevice);
+    };
+  }, [pathname]);
 
   useEffect(() => {
     setCurrentDate(
       new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
     );
 
+    const clearDeviceSession = () => {
+      clearClientConnectedDeviceCookie();
+      disconnectEsp32DeviceAction().catch(() => {});
+      setConnectedDeviceId(null);
+      setLiveBattery({ percent: 0, hasReading: false });
+    };
+
     const triggerExpiredSession = () => {
       if (isLoggingOutRef.current) return;
       isLoggingOutRef.current = true;
+      clearDeviceSession();
       setShowNotifications(false);
       setIsMobileMenuOpen(false);
       setShowExpiredPopup(true);
@@ -74,6 +194,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               triggerExpiredSession();
             } else if (res?.unauthenticated && !isLoggingOutRef.current) {
               isLoggingOutRef.current = true;
+              clearDeviceSession();
               window.location.replace('/');
             }
           })
@@ -104,6 +225,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         if (layoutData.deactivated) {
           if (!isLoggingOutRef.current) {
             isLoggingOutRef.current = true;
+            clearDeviceSession();
             setShowNotifications(false);
             setIsMobileMenuOpen(false);
             setShowDeactivatedPopup(true);
@@ -114,6 +236,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         if (layoutData.unauthenticated) {
           if (!isLoggingOutRef.current) {
             isLoggingOutRef.current = true;
+            clearDeviceSession();
             window.location.replace('/');
           }
           return;
@@ -139,11 +262,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             .from('Notification')
             .select('*')
             .eq('AccID', AccID)
+            .eq('isRead', false)
             .order('created_at', { ascending: false })
             .limit(20);
 
           if (!listError && notifList) {
-            setRecentNotifications(notifList);
+            setRecentNotifications(
+              notifList.filter(
+                (item) => !item.isRead && !markingReadIdsRef.current.has(item.NotifID)
+              )
+            );
           }
         }
       } catch (err) {
@@ -201,7 +329,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [pathname]);
 
   const handlePopupMarkAsRead = async (notifID: number, currentIsRead: boolean) => {
-    if (currentIsRead) return;
+    if (currentIsRead || markingReadIdsRef.current.has(notifID)) return;
+
+    markingReadIdsRef.current.add(notifID);
+    setRecentNotifications((prev) => prev.filter((item) => item.NotifID !== notifID));
+    setUnreadCount((prev) => Math.max(0, prev - 1));
 
     try {
       const { error } = await supabaseClient
@@ -209,16 +341,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         .update({ isRead: true })
         .eq('NotifID', notifID);
 
-      if (!error) {
-        setRecentNotifications((prev) =>
-          prev.map((item) => (item.NotifID === notifID ? { ...item, isRead: true } : item))
-        );
-        setUnreadCount((prev) => Math.max(0, prev - 1));
+      if (error) {
+        console.error('Error marking notification as read:', error);
       }
     } catch (err) {
       console.error('Error marking notification as read:', err);
+    } finally {
+      markingReadIdsRef.current.delete(notifID);
     }
   };
+
+  const unreadNotifications = recentNotifications.filter((notif) => !notif.isRead);
 
   const getActiveTabName = () => {
     if (pathname === '/dashboard') return 'Overview';
@@ -246,6 +379,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   const isAdmin = userRole.toLowerCase() === 'admin' || userRole.toLowerCase() === 'administrator';
   const navItems = isAdmin ? [...baseNavItems, ...adminNavItems] : baseNavItems;
+
+  const clampedBattery = Math.min(Math.max(liveBattery.percent, 0), 100);
+  const batteryBarWidth = Number(((clampedBattery / 100) * 20).toFixed(2));
+  const batteryFillColor = !liveBattery.hasReading
+    ? '#9ca3af'
+    : clampedBattery <= 20
+    ? '#dc2626'
+    : clampedBattery <= 50
+    ? '#d97706'
+    : '#16a34a';
 
   return (
     <SettingsProvider>
@@ -447,7 +590,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               </div>
             </Link>
 
-            <form action={logoutAction}>
+            <form
+              action={logoutAction}
+              onSubmit={() => {
+                isLoggingOutRef.current = true;
+                clearClientConnectedDeviceCookie();
+                setConnectedDeviceId(null);
+                setLiveBattery({ percent: 0, hasReading: false });
+                disconnectEsp32DeviceAction().catch(() => {});
+              }}
+            >
               <button
                 type="submit"
                 className="text-green-100 hover:text-white transition-colors shrink-0 ml-2 cursor-pointer bg-transparent border-none p-0 flex items-center"
@@ -497,8 +649,53 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <span className="text-base sm:text-lg text-black truncate">{getActiveTabName()}</span>
             </div>
 
-            <div className="flex items-center space-x-3">
-              <div className="relative flex items-center space-x-3" ref={notificationRef}>
+            <div className="flex items-center space-x-2 sm:space-x-3">
+              {/* Real-Time Battery Percentage Indicator (Shown across every panel when connected) */}
+              {connectedDeviceId && (
+                <div
+                  title={
+                    liveBattery.hasReading
+                      ? `Battery: ${clampedBattery}%`
+                      : 'Waiting for live battery reading...'
+                  }
+                  className="inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gray-100 border border-gray-200/60 shadow-inner shrink-0"
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 32 16"
+                    className="w-6 h-3.5 sm:w-7 sm:h-4 shrink-0"
+                  >
+                    <rect
+                      x="1"
+                      y="2"
+                      width="24"
+                      height="12"
+                      rx="3"
+                      fill="none"
+                      stroke="#374151"
+                      strokeWidth="1.8"
+                    />
+                    <rect x="26.5" y="5.5" width="2.5" height="5" rx="1" fill="#374151" />
+                    <rect
+                      x="3"
+                      y="4"
+                      width={batteryBarWidth}
+                      height="8"
+                      rx="1.5"
+                      fill={batteryFillColor}
+                      className="transition-all duration-500 ease-out"
+                    />
+                  </svg>
+                  <span
+                    className="text-xs font-extrabold tabular-nums"
+                    style={{ color: batteryFillColor }}
+                  >
+                    {clampedBattery}%
+                  </span>
+                </div>
+              )}
+
+              <div className="relative flex items-center space-x-2 sm:space-x-3" ref={notificationRef}>
                 {/* Current Date Displayed Beside Notification Bell */}
                 <span className="text-xs font-semibold text-gray-600 bg-gray-100 px-3 py-1.5 rounded-xl border border-gray-200/60 shadow-inner">
                   {currentDate}
@@ -549,8 +746,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     </div>
 
                     <div className="space-y-3 max-h-41.25 overflow-y-auto mb-3 pr-2 overscroll-contain scroll-smooth">
-                      {recentNotifications.length > 0 ? (
-                        recentNotifications.map((notif) => {
+                      {unreadNotifications.length > 0 ? (
+                        unreadNotifications.map((notif) => {
                           const dateObj = new Date(notif.created_at);
                           const timeString = isNaN(dateObj.getTime())
                             ? notif.created_at
@@ -569,15 +766,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                             <div
                               key={notif.NotifID}
                               onClick={() => handlePopupMarkAsRead(notif.NotifID, notif.isRead)}
-                              className={`p-3 rounded-xl relative transition-colors cursor-pointer border shrink-0 ${
-                                !notif.isRead
-                                  ? 'bg-sky-50/60 border-sky-100 hover:bg-sky-50'
-                                  : 'bg-gray-50 border-gray-100 hover:bg-gray-100'
-                              }`}
+                              className="p-3 rounded-xl relative transition-colors cursor-pointer border shrink-0 bg-sky-50/60 border-sky-100 hover:bg-sky-50"
                             >
-                              {!notif.isRead && (
-                                <span className="absolute top-3 right-3 w-2 h-2 bg-red-500 rounded-full"></span>
-                              )}
+                              <span className="absolute top-3 right-3 w-2 h-2 bg-red-500 rounded-full"></span>
                               <p className="text-xs text-gray-800 font-medium pr-4 leading-snug">
                                 {notif.desc}
                               </p>
@@ -587,7 +778,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                         })
                       ) : (
                         <div className="text-center py-6">
-                          <p className="text-xs text-gray-500">No new notifications</p>
+                          <p className="text-xs text-gray-500">No unread notifications</p>
                         </div>
                       )}
                     </div>

@@ -4,6 +4,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
+import { getSavedEsp32LinkAction } from '../actions';
 
 const MANUAL_LOCK_TIMEOUT_SECONDS = 10;
 const MAX_ACTIVITY_DESC_LENGTH = 200;
@@ -34,6 +35,20 @@ async function getLoggedInAccID(): Promise<number | null> {
     return data.AccID;
   } catch (err) {
     console.error('Error resolving session AccID:', err);
+    return null;
+  }
+}
+
+async function getActiveDeviceId(): Promise<string | null> {
+  try {
+    const savedRes = await getSavedEsp32LinkAction();
+    const deviceId = savedRes?.success ? savedRes.savedDevice?.deviceId ?? null : null;
+    if (!deviceId || deviceId === 'ESP32-WIFIMANAGER-AP') {
+      return null;
+    }
+    return deviceId;
+  } catch (err) {
+    console.error('Error resolving active device_id:', err);
     return null;
   }
 }
@@ -80,13 +95,19 @@ export async function getGlobalManualStateAction() {
       const timeoutDesc =
         'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
       const nowIso = new Date(nowMs).toISOString();
+      const activeDeviceId = await getActiveDeviceId();
 
-      await supabase
-        .from('CareAct')
-        .insert([{ desc: timeoutDesc, AccID: primary.AccID, created_at: nowIso }]);
-      await supabase
-        .from('Audit')
-        .insert([{ desc: timeoutDesc, AccID: primary.AccID, created_at: nowIso }]);
+      if (activeDeviceId) {
+        await supabase.from('CareAct').insert([
+          {
+            desc: timeoutDesc,
+            AccID: primary.AccID,
+            device_id: activeDeviceId,
+            created_at: nowIso,
+          },
+        ]);
+        revalidatePath('/dashboard/care-activity');
+      }
 
       return {
         success: true,
@@ -185,9 +206,19 @@ export async function handleModeToggleAction(isManual: boolean) {
     const description = isManual
       ? 'System switched to Manual control'
       : 'System switched to Automatic control (Equipment reset to OFF)';
+    const activeDeviceId = await getActiveDeviceId();
 
-    await supabase.from('CareAct').insert([{ desc: description, AccID: accID, created_at: nowIso }]);
-    await supabase.from('Audit').insert([{ desc: description, AccID: accID, created_at: nowIso }]);
+    if (activeDeviceId) {
+      await supabase.from('CareAct').insert([
+        {
+          desc: description,
+          AccID: accID,
+          device_id: activeDeviceId,
+          created_at: nowIso,
+        },
+      ]);
+      revalidatePath('/dashboard/care-activity');
+    }
 
     revalidatePath('/dashboard/manual-controller');
     return { success: true };
@@ -207,6 +238,11 @@ export async function logCareActivityAction(description: string) {
       return { success: false, error: 'Invalid activity description.' };
     }
 
+    const activeDeviceId = await getActiveDeviceId();
+    if (!activeDeviceId) {
+      return { success: false, error: 'No connected device found for care activity.' };
+    }
+
     const supabase = getSupabase();
     const nowIso = new Date().toISOString();
 
@@ -216,9 +252,18 @@ export async function logCareActivityAction(description: string) {
       .eq('AccID', accID)
       .eq('is_global_manual', true);
 
-    await supabase.from('CareAct').insert([{ desc: cleanDesc, AccID: accID, created_at: nowIso }]);
-    await supabase.from('Audit').insert([{ desc: cleanDesc, AccID: accID, created_at: nowIso }]);
+    const { error: insertError } = await supabase.from('CareAct').insert([
+      {
+        desc: cleanDesc,
+        AccID: accID,
+        device_id: activeDeviceId,
+        created_at: nowIso,
+      },
+    ]);
 
+    if (insertError) throw insertError;
+
+    revalidatePath('/dashboard/care-activity');
     return { success: true };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);
@@ -228,6 +273,18 @@ export async function logCareActivityAction(description: string) {
 
 export async function fetchTelemetryAction(selectedTimeline: string, selectedParameter: string) {
   try {
+    const savedRes = await getSavedEsp32LinkAction();
+    const activeDeviceId = savedRes?.success ? savedRes.savedDevice?.deviceId ?? null : null;
+
+    if (!activeDeviceId) {
+      return {
+        success: true,
+        hasConnectedDevice: false,
+        activeDeviceId: null,
+        chartHistory: [],
+      };
+    }
+
     const supabase = getSupabase();
     const nowMs = Date.now();
 
@@ -238,15 +295,26 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
 
     const timeAgoIso = new Date(nowMs - offsetMs).toISOString();
 
-    const { data, error } = await supabase
+    let query = supabase
       .from('EnvParam')
-      .select('created_at, temperature, soil, rain, water_lvl')
+      .select('created_at, temperature, soil, sunlight, water_lvl')
       .gte('created_at', timeAgoIso)
       .order('created_at', { ascending: false })
       .limit(50);
 
+    if (activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
+      query = query.eq('device_id', activeDeviceId);
+    }
+
+    const { data, error } = await query;
+
     if (error || !data) {
-      return { success: false, chartHistory: [] };
+      return {
+        success: false,
+        hasConnectedDevice: true,
+        activeDeviceId,
+        chartHistory: [],
+      };
     }
 
     const envData = data.reverse();
@@ -262,8 +330,9 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
         case 'Soil Moisture':
           val = record.soil ?? 0;
           break;
-        case 'Rain Detection':
-          val = record.rain ?? 0;
+        case 'Sunlight':
+        case 'Sunlight Detection':
+          val = record.sunlight ?? 0;
           break;
         case 'Water Reservoir':
           val = record.water_lvl ?? 0;
@@ -288,9 +357,19 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
       };
     });
 
-    return { success: true, chartHistory };
+    return {
+      success: true,
+      hasConnectedDevice: true,
+      activeDeviceId,
+      chartHistory,
+    };
   } catch (err) {
     console.error('Error fetching telemetry action:', err);
-    return { success: false, chartHistory: [] };
+    return {
+      success: false,
+      hasConnectedDevice: false,
+      activeDeviceId: null,
+      chartHistory: [],
+    };
   }
 }

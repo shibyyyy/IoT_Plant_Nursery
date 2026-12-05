@@ -8,7 +8,16 @@ import { cookies, headers } from 'next/headers';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 
-const SESSION_IDLE_TIMEOUT_SECONDS = 1 * 60;
+const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60;
+const MAX_LOGIN_ATTEMPTS = 3;
+const LOGIN_LOCKDOWN_SECONDS = 30;
+const LOGIN_LOCKDOWN_MS = LOGIN_LOCKDOWN_SECONDS * 1000;
+const LOGIN_GUARD_COOKIE = 'sproutly_login_guard';
+
+interface LoginGuardPayload {
+  attempts: number;
+  lockedUntil: number | null;
+}
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseKey =
@@ -31,15 +40,153 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+function getLoginGuardSecret(): string {
+  return (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    'sproutly-login-guard-secret'
+  );
+}
+
+function signLoginGuard(payload: LoginGuardPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getLoginGuardSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function parseLoginGuard(rawValue?: string): LoginGuardPayload {
+  if (!rawValue) return { attempts: 0, lockedUntil: null };
+  const [encoded, sig] = rawValue.split('.');
+  if (!encoded || !sig) return { attempts: 0, lockedUntil: null };
+
+  const expectedSig = crypto
+    .createHmac('sha256', getLoginGuardSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  if (sig !== expectedSig) {
+    return { attempts: 0, lockedUntil: null };
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    const attempts = Number.isFinite(parsed?.attempts) ? Math.max(0, Number(parsed.attempts)) : 0;
+    const lockedUntil =
+      typeof parsed?.lockedUntil === 'number' && Number.isFinite(parsed.lockedUntil)
+        ? parsed.lockedUntil
+        : null;
+    return { attempts, lockedUntil };
+  } catch {
+    return { attempts: 0, lockedUntil: null };
+  }
+}
+
+async function setLoginGuardCookie(
+  cookieStore: Awaited<ReturnType<typeof cookies>>,
+  payload: LoginGuardPayload
+) {
+  cookieStore.set({
+    name: LOGIN_GUARD_COOKIE,
+    value: signLoginGuard(payload),
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: 15 * 60,
+  });
+}
+
+export async function getLoginLockStatusAction() {
+  const cookieStore = await cookies();
+  const guard = parseLoginGuard(cookieStore.get(LOGIN_GUARD_COOKIE)?.value);
+
+  if (guard.lockedUntil && Date.now() < guard.lockedUntil) {
+    return {
+      lockedUntil: guard.lockedUntil,
+      failedAttempts: guard.attempts,
+    };
+  }
+
+  if (guard.lockedUntil && Date.now() >= guard.lockedUntil) {
+    cookieStore.delete(LOGIN_GUARD_COOKIE);
+  }
+
+  return {
+    lockedUntil: null,
+    failedAttempts: guard.lockedUntil ? 0 : guard.attempts,
+  };
+}
+
 export async function loginAction(prevState: any, formData: FormData) {
   const rawIdentifier =
     ((formData.get('identifier') ?? formData.get('username')) as string) || '';
   const identifier = rawIdentifier.trim();
   const password = formData.get('password') as string;
 
-  if (!identifier || !password) {
-    return { error: 'Please fill in all fields.', identifier };
+  const cookieStore = await cookies();
+  let guard = parseLoginGuard(cookieStore.get(LOGIN_GUARD_COOKIE)?.value);
+
+  // Enforce active 30-second lockdown before any credential check
+  if (guard.lockedUntil && Date.now() < guard.lockedUntil) {
+    return {
+      error: `Too many failed login attempts.`,
+      identifier,
+      lockedUntil: guard.lockedUntil,
+      failedAttempts: guard.attempts,
+    };
   }
+
+  // Clear expired lockdown so the user starts fresh after 30 seconds
+  if (guard.lockedUntil && Date.now() >= guard.lockedUntil) {
+    guard = { attempts: 0, lockedUntil: null };
+    cookieStore.delete(LOGIN_GUARD_COOKIE);
+  }
+
+  if (!identifier || !password) {
+    return {
+      error: 'Please fill in all fields.',
+      identifier,
+      lockedUntil: null,
+      failedAttempts: guard.attempts,
+    };
+  }
+
+  const recordFailedAttempt = async () => {
+    const nextAttempts = guard.attempts + 1;
+
+    if (nextAttempts >= MAX_LOGIN_ATTEMPTS) {
+      const lockedUntil = Date.now() + LOGIN_LOCKDOWN_MS;
+      await setLoginGuardCookie(cookieStore, {
+        attempts: nextAttempts,
+        lockedUntil,
+      });
+
+      return {
+        error: `Too many failed login attempts. Please wait ${LOGIN_LOCKDOWN_SECONDS} seconds before trying again.`,
+        identifier,
+        lockedUntil,
+        failedAttempts: nextAttempts,
+      };
+    }
+
+    await setLoginGuardCookie(cookieStore, {
+      attempts: nextAttempts,
+      lockedUntil: null,
+    });
+
+    const attemptsRemaining = MAX_LOGIN_ATTEMPTS - nextAttempts;
+    return {
+      error: `Invalid username/email or password. (${attemptsRemaining} attempt${
+        attemptsRemaining === 1 ? '' : 's'
+      } remaining before 30s lockdown)`,
+      identifier,
+      lockedUntil: null,
+      failedAttempts: nextAttempts,
+    };
+  };
 
   try {
     const primaryColumn = identifier.includes('@') ? 'email' : 'username';
@@ -63,7 +210,7 @@ export async function loginAction(prevState: any, formData: FormData) {
 
     if (error || !user) {
       console.error('Login user lookup failed:', error);
-      return { error: 'Invalid username/email or password.', identifier };
+      return await recordFailedAttempt();
     }
 
     let isPasswordValid = false;
@@ -74,21 +221,48 @@ export async function loginAction(prevState: any, formData: FormData) {
     }
 
     if (!isPasswordValid) {
-      return { error: 'Invalid username/email or password.', identifier };
+      return await recordFailedAttempt();
     }
 
     const accountStatus = user.status ? user.status.toLowerCase() : 'active';
     if (accountStatus === 'pending') {
-      return { error: 'Account registration is still under review.', identifier };
+      return {
+        error: 'Account registration is still under review.',
+        identifier,
+        lockedUntil: null,
+        failedAttempts: guard.attempts,
+      };
     }
     if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
-      return { error: 'Account deactivated, contact the Admin.', identifier };
+      return {
+        error: 'Account deactivated, contact the Admin.',
+        identifier,
+        lockedUntil: null,
+        failedAttempts: guard.attempts,
+      };
     }
     if (accountStatus === 'rejected') {
-      return { error: 'Account registration rejected, contact the Admin.', identifier };
+      return {
+        error: 'Account registration rejected, contact the Admin.',
+        identifier,
+        lockedUntil: null,
+        failedAttempts: guard.attempts,
+      };
     }
 
-    const cookieStore = await cookies();
+    // Clear failed attempt tracker and any stale device link on fresh login
+    cookieStore.delete(LOGIN_GUARD_COOKIE);
+    cookieStore.delete('sproutly_connected_device');
+    cookieStore.set({
+      name: 'sproutly_connected_device',
+      value: '',
+      httpOnly: false,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: 0,
+    });
+
     cookieStore.set({
       name: 'sproutly_session',
       value: user.username.trim(),
@@ -110,7 +284,12 @@ export async function loginAction(prevState: any, formData: FormData) {
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
     console.error('Login error:', err);
-    return { error: 'An unexpected error occurred. Please try again.', identifier };
+    return {
+      error: 'An unexpected error occurred. Please try again.',
+      identifier,
+      lockedUntil: null,
+      failedAttempts: guard.attempts,
+    };
   }
 
   redirect('/dashboard');
@@ -130,6 +309,17 @@ export async function logoutAction() {
 
   cookieStore.delete('sproutly_session');
   cookieStore.delete('sproutly_last_active');
+  cookieStore.delete('sproutly_connected_device');
+  cookieStore.set({
+    name: 'sproutly_connected_device',
+    value: '',
+    httpOnly: false,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: 0,
+  });
+
   redirect('/');
 }
 

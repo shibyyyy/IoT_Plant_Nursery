@@ -198,10 +198,7 @@ export default function UserRolesPage() {
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="space-y-1">
-            <div className="text-xs text-gray-400 font-medium">
-              Administration <span className="mx-1">›</span>{' '}
-              <span className="text-gray-600">User & roles</span>
-            </div>
+            
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">
               User & roles
             </h1>

@@ -114,10 +114,7 @@ export default function AuditLogPage() {
     <main className="p-4 sm:p-8 space-y-6 flex-1 bg-gray-50/30 min-h-screen flex flex-col justify-between">
       <div className="space-y-6">
         <div className="space-y-1">
-          <div className="text-xs text-gray-400 font-medium">
-            Administration <span className="mx-1">›</span>{' '}
-            <span className="text-gray-600">Global reports</span>
-          </div>
+          
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">
             Audit Log
           </h1>

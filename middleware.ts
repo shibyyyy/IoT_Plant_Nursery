@@ -2,7 +2,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-const SESSION_IDLE_TIMEOUT_MS = 1 * 60 * 1000;
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
 export async function middleware(request: NextRequest) {
   // Allow Server Action RPC calls to pass through so they return a valid Flight payload
