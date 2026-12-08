@@ -12,6 +12,7 @@ import {
 
 export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<'Notifications' | 'Display'>('Display');
+  const [isUpdating, setIsUpdating] = useState(false);
 
   const {
     readingStyle,
@@ -28,13 +29,29 @@ export default function SettingsPage() {
 
   const [allNotifications, setAllNotifications] = useState(true);
 
+  const handleSingleToggle = async (setter: (val: boolean) => Promise<void> | void, nextVal: boolean) => {
+    if (isUpdating) return;
+    setIsUpdating(true);
+    try {
+      await setter(nextVal);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
   const handleMasterToggle = async () => {
+    if (isUpdating) return;
     const newState = !allNotifications;
+    setIsUpdating(true);
     setAllNotifications(newState);
-    await setNotTemp(newState);
-    await setNotSoil(newState);
-    await setNotRain(newState);
-    await setNotTank(newState);
+    try {
+      await setNotTemp(newState);
+      await setNotSoil(newState);
+      await setNotRain(newState);
+      await setNotTank(newState);
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   useEffect(() => {
@@ -45,13 +62,26 @@ export default function SettingsPage() {
     }
   }, [notTemp, notSoil, notRain, notTank]);
 
-  const ToggleSwitch = ({ checked, onChange }: { checked: boolean; onChange: () => void }) => (
+  const ToggleSwitch = ({
+    checked,
+    onChange,
+    disabled = false,
+    label,
+  }: {
+    checked: boolean;
+    onChange: () => void;
+    disabled?: boolean;
+    label: string;
+  }) => (
     <button
       type="button"
+      aria-label={label}
+      aria-pressed={checked}
+      disabled={disabled}
       onClick={onChange}
-      className={`w-14 h-7 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${
-        checked ? 'bg-[#22c55e]' : 'bg-gray-200'
-      }`}
+      className={`w-14 h-7 rounded-full transition-colors flex items-center px-1 focus:outline-none ${
+        disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+      } ${checked ? 'bg-[#22c55e]' : 'bg-gray-200'}`}
     >
       <div
         className={`w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform ${
@@ -111,27 +141,52 @@ export default function SettingsPage() {
                   <div className="text-[#1da055] font-semibold text-lg">All notifications</div>
                   <div className="text-xs text-gray-400 mt-0.5">Master switch</div>
                 </div>
-                <ToggleSwitch checked={allNotifications} onChange={handleMasterToggle} />
+                <ToggleSwitch
+                  label="Toggle all notifications"
+                  checked={allNotifications}
+                  disabled={isUpdating}
+                  onChange={handleMasterToggle}
+                />
               </div>
               <hr className="border-purple-100/50" />
               <div className="flex items-center justify-between py-3">
                 <div className="text-[#1da055] font-semibold text-lg">Temperature</div>
-                <ToggleSwitch checked={notTemp} onChange={() => setNotTemp(!notTemp)} />
+                <ToggleSwitch
+                  label="Toggle temperature notifications"
+                  checked={notTemp}
+                  disabled={isUpdating}
+                  onChange={() => handleSingleToggle(setNotTemp, !notTemp)}
+                />
               </div>
               <hr className="border-purple-100/50" />
               <div className="flex items-center justify-between py-3">
                 <div className="text-[#1da055] font-semibold text-lg">Soil moisture</div>
-                <ToggleSwitch checked={notSoil} onChange={() => setNotSoil(!notSoil)} />
+                <ToggleSwitch
+                  label="Toggle soil moisture notifications"
+                  checked={notSoil}
+                  disabled={isUpdating}
+                  onChange={() => handleSingleToggle(setNotSoil, !notSoil)}
+                />
               </div>
               <hr className="border-purple-100/50" />
               <div className="flex items-center justify-between py-3">
                 <div className="text-[#1da055] font-semibold text-lg">Rain level</div>
-                <ToggleSwitch checked={notRain} onChange={() => setNotRain(!notRain)} />
+                <ToggleSwitch
+                  label="Toggle rain level notifications"
+                  checked={notRain}
+                  disabled={isUpdating}
+                  onChange={() => handleSingleToggle(setNotRain, !notRain)}
+                />
               </div>
               <hr className="border-purple-100/50" />
               <div className="flex items-center justify-between py-3">
                 <div className="text-[#1da055] font-semibold text-lg">Water tank</div>
-                <ToggleSwitch checked={notTank} onChange={() => setNotTank(!notTank)} />
+                <ToggleSwitch
+                  label="Toggle water tank notifications"
+                  checked={notTank}
+                  disabled={isUpdating}
+                  onChange={() => handleSingleToggle(setNotTank, !notTank)}
+                />
               </div>
             </div>
           </div>

@@ -3,6 +3,14 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
+import { revalidatePath } from 'next/cache';
+import {
+  PARAMETER_THRESHOLDS,
+  ParameterKey,
+  SettingColumnKey,
+  StatusLevel,
+  TelemetrySnapshot,
+} from './thresholds';
 
 const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60;
 const SESSION_IDLE_TIMEOUT_MS = SESSION_IDLE_TIMEOUT_SECONDS * 1000;
@@ -17,13 +25,16 @@ const getSupabase = () => {
   return createClient(supabaseUrl, supabaseKey);
 };
 
+// Serializes threshold evaluation per AccID to prevent duplicate inserts from concurrent polls
+const activeEvaluationLocks = new Map<number, Promise<any>>();
+
 export interface Esp32DeviceItem {
   deviceId: string;
   name: string;
   apSsid: string;
   portalIp: string;
   wifiSsid?: string | null;
-  status: 'Captive Portal Active' | 'Online';
+  status: 'Captive Portal Active' | 'Online' | 'Offline';
   lastSeen?: string | null;
   source: 'wifimanager-portal' | 'realtime-presence';
 }
@@ -62,6 +73,358 @@ function hasValidSession(cookieStore: Awaited<ReturnType<typeof cookies>>): bool
   }
 
   return true;
+}
+
+function buildNotificationDesc(params: {
+  parameter: ParameterKey;
+  isAlert: boolean;
+  status: StatusLevel;
+  formattedValue: string;
+  safeRangeText: string;
+  readStyle?: string | null;
+}) {
+  const { parameter, isAlert, status, formattedValue, safeRangeText, readStyle } = params;
+  const isDescriptive = (readStyle || '').toLowerCase() === 'descriptive';
+
+  if (isAlert) {
+    return isDescriptive
+      ? `[${parameter}] Alert: ${parameter} reached ${formattedValue} (${status}), outside the safe range of ${safeRangeText}.`
+      : `[${parameter}] Alert: ${formattedValue} (${status} · Safe: ${safeRangeText})`;
+  }
+
+  return isDescriptive
+    ? `[${parameter}] Normal: ${parameter} returned to normal at ${formattedValue} (Safe range: ${safeRangeText}).`
+    : `[${parameter}] Normal: ${formattedValue} (Back within ${safeRangeText})`;
+}
+
+/**
+ * Saves the accumulated sunlight exposure seconds into `EnvParam.sunlight`
+ * once an active exposure session transitions back to shaded (`Exposed -> Shaded`).
+ */
+export async function saveSunlightExposureAction(params: {
+  accumulatedSeconds: number;
+  temperature?: number;
+  soil?: number;
+  water_lvl?: number;
+}) {
+  try {
+    const cookieStore = await cookies();
+    if (!hasValidSession(cookieStore)) {
+      return { success: false, error: 'Session expired. Please log in again.' };
+    }
+
+    const savedDevice = parseConnectedDeviceCookie(
+      cookieStore.get('sproutly_connected_device')?.value
+    );
+    const activeDeviceId = savedDevice?.deviceId || null;
+    if (!activeDeviceId || activeDeviceId === 'ESP32-WIFIMANAGER-AP') {
+      return { success: false, error: 'No connected ESP32 device.' };
+    }
+
+    const cleanSeconds = Math.max(1, Math.round(Number(params.accumulatedSeconds) || 0));
+    if (!Number.isFinite(cleanSeconds) || cleanSeconds <= 0) {
+      return { success: false, error: 'Invalid accumulated sunlight duration.' };
+    }
+
+    const supabase = getSupabase();
+
+    // Deduplicate if the ESP32 firmware already inserted this completed exposure row
+    const fiveSecondsAgoIso = new Date(Date.now() - 5000).toISOString();
+    const { data: recentExposure } = await supabase
+      .from('EnvParam')
+      .select('created_at, sunlight')
+      .eq('device_id', activeDeviceId)
+      .gt('sunlight', 0)
+      .gte('created_at', fiveSecondsAgoIso)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (recentExposure) {
+      return { success: true, deduplicated: true, savedSeconds: recentExposure.sunlight };
+    }
+
+    // Inherit latest sensor metrics if any snapshot field was omitted
+    let temperature = Number(params.temperature);
+    let soil = Number(params.soil);
+    let waterLvl = Number(params.water_lvl);
+
+    if (
+      !Number.isFinite(temperature) ||
+      !Number.isFinite(soil) ||
+      !Number.isFinite(waterLvl)
+    ) {
+      const { data: latestRow } = await supabase
+        .from('EnvParam')
+        .select('temperature, soil, water_lvl')
+        .eq('device_id', activeDeviceId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (!Number.isFinite(temperature)) temperature = Number(latestRow?.temperature ?? 0);
+      if (!Number.isFinite(soil)) soil = Number(latestRow?.soil ?? 0);
+      if (!Number.isFinite(waterLvl)) waterLvl = Number(latestRow?.water_lvl ?? 0);
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: insertError } = await supabase.from('EnvParam').insert([
+      {
+        device_id: activeDeviceId,
+        temperature,
+        soil,
+        sunlight: cleanSeconds,
+        water_lvl: waterLvl,
+        created_at: nowIso,
+      },
+    ]);
+
+    if (insertError) {
+      console.error('Error saving accumulated sunlight to EnvParam:', insertError);
+      return { success: false, error: insertError.message };
+    }
+
+    return { success: true, savedSeconds: cleanSeconds };
+  } catch (err: any) {
+    console.error('Unexpected error saving sunlight exposure:', err);
+    return { success: false, error: err?.message || 'Failed to save sunlight exposure.' };
+  }
+}
+
+/**
+ * Evaluates a sensor reading against thresholds using `UserAcc`, `UserSettings`, and `Notification`:
+ * - Creates 1 alert notification when a threshold is met (only if that parameter toggle is true in `UserSettings`)
+ * - Suppresses duplicate notifications while the parameter remains out of range
+ * - Creates 1 normal notification when the parameter returns to the safe range
+ */
+export async function evaluateThresholdNotifications(params: {
+  reading: TelemetrySnapshot;
+  targetAccId?: number;
+  forceAlertIfBreached?: boolean;
+}) {
+  const runEvaluation = async () => {
+    try {
+      const { reading, targetAccId, forceAlertIfBreached = false } = params;
+      const supabase = getSupabase();
+
+      let accQuery = supabase.from('UserAcc').select('AccID, SettingID');
+      if (targetAccId !== undefined) {
+        accQuery = accQuery.eq('AccID', targetAccId);
+      }
+
+      const { data: accounts, error: accError } = await accQuery;
+      if (accError || !accounts || accounts.length === 0) {
+        return { success: true, created: 0 };
+      }
+
+      const settingIds = Array.from(
+        new Set(
+          accounts
+            .map((acc: any) => acc.SettingID)
+            .filter((id: any) => id !== null && id !== undefined)
+        )
+      );
+
+      const settingsMap = new Map<number, any>();
+      if (settingIds.length > 0) {
+        const { data: settingsRows } = await supabase
+          .from('UserSettings')
+          .select('SettingID, readStyle, notTemp, notSoil, notRain, notTank')
+          .in('SettingID', settingIds);
+
+        (settingsRows || []).forEach((row: any) => {
+          settingsMap.set(Number(row.SettingID), row);
+        });
+      }
+
+      const parameterKeys = Object.keys(PARAMETER_THRESHOLDS) as ParameterKey[];
+      const rowsToInsert: {
+        AccID: number;
+        desc: string;
+        isRead: boolean;
+        created_at: string;
+      }[] = [];
+
+      const nowIso = new Date().toISOString();
+
+      for (const acc of accounts as any[]) {
+        // Default to enabled when UserAcc.SettingID is null (matches fetchUserSettingsAction)
+        const settings =
+          acc.SettingID !== null && acc.SettingID !== undefined
+            ? settingsMap.get(Number(acc.SettingID))
+            : {
+                readStyle: 'Statistical',
+                notTemp: true,
+                notSoil: true,
+                notRain: true,
+                notTank: true,
+              };
+
+        if (!settings) continue;
+
+        for (const paramKey of parameterKeys) {
+          const config = PARAMETER_THRESHOLDS[paramKey];
+
+          // Only generate notifications if the setting in UserSettings is true
+          const isEnabled = Boolean(settings[config.settingColumn]);
+          if (!isEnabled) continue;
+
+          const rawValue = reading[config.envField];
+          if (rawValue === null || rawValue === undefined || !Number.isFinite(Number(rawValue))) {
+            continue;
+          }
+
+          const numericVal = Number(rawValue);
+          const currentStatus = config.evaluateStatus(numericVal);
+          const isThresholdMet = currentStatus !== 'Safe';
+
+          // Order by NotifID descending so the latest state transition is always deterministic
+          const prefix = `[${paramKey}]`;
+          const { data: lastNotif } = await supabase
+            .from('Notification')
+            .select('NotifID, desc')
+            .eq('AccID', acc.AccID)
+            .ilike('desc', `${prefix}%`)
+            .order('NotifID', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+          const wasAlertActive = Boolean(lastNotif?.desc?.startsWith(`${prefix} Alert:`));
+
+          if ((!wasAlertActive || forceAlertIfBreached) && isThresholdMet) {
+            rowsToInsert.push({
+              AccID: acc.AccID,
+              desc: buildNotificationDesc({
+                parameter: paramKey,
+                isAlert: true,
+                status: currentStatus,
+                formattedValue: config.formatValue(numericVal),
+                safeRangeText: config.safeRangeText,
+                readStyle: settings.readStyle,
+              }),
+              isRead: false,
+              created_at: nowIso,
+            });
+          } else if (wasAlertActive && !isThresholdMet) {
+            rowsToInsert.push({
+              AccID: acc.AccID,
+              desc: buildNotificationDesc({
+                parameter: paramKey,
+                isAlert: false,
+                status: 'Safe',
+                formattedValue: config.formatValue(numericVal),
+                safeRangeText: config.safeRangeText,
+                readStyle: settings.readStyle,
+              }),
+              isRead: false,
+              created_at: nowIso,
+            });
+          }
+        }
+      }
+
+      if (rowsToInsert.length > 0) {
+        const { error: insertError } = await supabase.from('Notification').insert(rowsToInsert);
+        if (insertError) {
+          console.error('Error inserting into Notification:', insertError);
+          return { success: false, error: insertError.message };
+        }
+      }
+
+      return { success: true, created: rowsToInsert.length };
+    } catch (err: any) {
+      console.error('Error evaluating threshold notifications:', err);
+      return { success: false, error: err?.message || 'Failed to evaluate notifications.' };
+    }
+  };
+
+  if (params.targetAccId !== undefined) {
+    const previous = activeEvaluationLocks.get(params.targetAccId) || Promise.resolve();
+    const current = previous.then(runEvaluation, runEvaluation);
+    activeEvaluationLocks.set(params.targetAccId, current);
+    try {
+      return await current;
+    } finally {
+      if (activeEvaluationLocks.get(params.targetAccId) === current) {
+        activeEvaluationLocks.delete(params.targetAccId);
+      }
+    }
+  }
+
+  return runEvaluation();
+}
+
+/**
+ * Updates `notTemp`, `notSoil`, `notRain`, or `notTank` in `UserSettings`.
+ * When switched from false -> true, immediately evaluates the latest `EnvParam`
+ * reading so notifications resume right away if a threshold is currently met.
+ */
+export async function updateParameterNotificationSettingAction(
+  column: SettingColumnKey,
+  enabled: boolean
+) {
+  try {
+    const cookieStore = await cookies();
+    if (!hasValidSession(cookieStore)) {
+      return { success: false, error: 'Session expired. Please log in again.' };
+    }
+
+    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
+    if (!sessionUsername) return { success: false, error: 'Not authenticated' };
+
+    const supabase = getSupabase();
+    const { data: userRow, error: userErr } = await supabase
+      .from('UserAcc')
+      .select('AccID, SettingID')
+      .ilike('username', sessionUsername)
+      .maybeSingle();
+
+    if (userErr || !userRow?.SettingID) {
+      return { success: false, error: 'UserSettings record not found for account.' };
+    }
+
+    const { error: updateErr } = await supabase
+      .from('UserSettings')
+      .update({ [column]: enabled })
+      .eq('SettingID', userRow.SettingID);
+
+    if (updateErr) {
+      return { success: false, error: updateErr.message };
+    }
+
+    // Resume threshold evaluation immediately when switched back ON (false -> true)
+    if (enabled) {
+      const savedDevice = parseConnectedDeviceCookie(
+        cookieStore.get('sproutly_connected_device')?.value
+      );
+      const activeDeviceId = savedDevice?.deviceId || null;
+
+      if (activeDeviceId && activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
+        const { data: latestEnv } = await supabase
+          .from('EnvParam')
+          .select('temperature, soil, sunlight, water_lvl')
+          .eq('device_id', activeDeviceId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (latestEnv) {
+          await evaluateThresholdNotifications({
+            reading: latestEnv,
+            targetAccId: userRow.AccID,
+            forceAlertIfBreached: true,
+          });
+        }
+      }
+    }
+
+    revalidatePath('/dashboard');
+    revalidatePath('/dashboard/settings');
+    return { success: true };
+  } catch (err: any) {
+    console.error('Error updating UserSettings notification toggle:', err);
+    return { success: false, error: err?.message || 'Failed to update setting.' };
+  }
 }
 
 export async function fetchDashboardDataAction(metricFilter: string) {
@@ -103,9 +466,9 @@ export async function fetchDashboardDataAction(metricFilter: string) {
     if (loggedInUsername) {
       const { data, error } = await supabase
         .from('UserAcc')
-        .select('username')
-        .eq('username', loggedInUsername)
-        .single();
+        .select('AccID, username')
+        .ilike('username', loggedInUsername)
+        .maybeSingle();
 
       if (!error && data) {
         resolvedUsername = data.username;
@@ -157,15 +520,17 @@ export async function fetchDashboardDataAction(metricFilter: string) {
     };
 
     if (!latestError && latestRow) {
+      const savedSunlightSeconds = Number(latestRow.sunlight ?? 0);
       latestStats = {
         temperature: latestRow.temperature ?? 0,
         soil: latestRow.soil ?? 0,
-        sunlight: latestRow.sunlight ?? 0,
+        // Saved EnvParam.sunlight holds accumulated seconds recorded when returning to shaded
+        sunlight: 0,
         water_lvl: latestRow.water_lvl ?? 0,
         battery: latestRow.battery ?? 0,
         voltage: latestRow.voltage ?? 0,
         created_at: latestRow.created_at ?? null,
-        sunlight_duration: latestRow.sunlight_duration ?? null,
+        sunlight_duration: savedSunlightSeconds > 0 ? savedSunlightSeconds : null,
       };
     }
 
@@ -192,7 +557,7 @@ export async function fetchDashboardDataAction(metricFilter: string) {
       if (fallbackPlant?.name) plantName = fallbackPlant.name;
     }
 
-    // 3. Fetch 5-minute chart history scoped to the connected device
+    // 3. Fetch chart history scoped to the connected device
     let chartHistory: any[] = [];
 
     const dataKeyMap: Record<string, string> = {
@@ -253,14 +618,15 @@ export async function fetchDashboardDataAction(metricFilter: string) {
                 ...(hasSubMinuteReadings ? { second: '2-digit' } : {}),
               });
 
+          const accumulatedSunSec = Number(item.sunlight ?? 0);
           return {
             created_at: item.created_at ?? null,
             time: timeLabel,
             value: item[targetDataKey] ?? 0,
             voltage: item.voltage ?? 0,
-            sunlight: item.sunlight ?? 0,
-            sunlight_duration: item.sunlight_duration ?? null,
-            status: (item.sunlight ?? 0) > 0 ? 'Exposed' : 'Shaded',
+            sunlight: accumulatedSunSec,
+            sunlight_duration: accumulatedSunSec > 0 ? accumulatedSunSec : null,
+            status: accumulatedSunSec > 0 ? 'Exposed' : 'Shaded',
           };
         });
       }
@@ -365,7 +731,7 @@ export async function fetchExportEnvDataAction(params: {
 
     const { data, error } = await supabase
       .from('EnvParam')
-      .select('created_at, temperature, soil, sunlight, water_lvl, battery, voltage')
+      .select('created_at, temperature, soil, sunlight, water_lvl')
       .eq('device_id', activeDeviceId)
       .gte('created_at', fromIso)
       .lte('created_at', toIso)
@@ -382,8 +748,8 @@ export async function fetchExportEnvDataAction(params: {
       soil: Number(r.soil ?? 0),
       sunlight: Number(r.sunlight ?? 0),
       water_lvl: Number(r.water_lvl ?? 0),
-      battery: Number(r.battery ?? 0),
-      voltage: Number(r.voltage ?? 0),
+      battery: 0,
+      voltage: 0,
     }));
 
     return {
@@ -587,7 +953,32 @@ export async function fetchLayoutUserDataAction() {
       .update({ last_seen: new Date().toISOString() })
       .eq('AccID', data.AccID);
 
-    return { success: true, userData: data };
+    // Evaluate threshold Alert / Normal transitions across ALL dashboard routes
+    let notificationsCreated = 0;
+    const savedDevice = parseConnectedDeviceCookie(
+      cookieStore.get('sproutly_connected_device')?.value
+    );
+    const activeDeviceId = savedDevice?.deviceId || null;
+
+    if (activeDeviceId && activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
+      const { data: latestEnv } = await supabase
+        .from('EnvParam')
+        .select('temperature, soil, sunlight, water_lvl')
+        .eq('device_id', activeDeviceId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (latestEnv) {
+        const evalRes = await evaluateThresholdNotifications({
+          reading: latestEnv,
+          targetAccId: data.AccID,
+        });
+        notificationsCreated = evalRes?.created ?? 0;
+      }
+    }
+
+    return { success: true, userData: data, notificationsCreated };
   } catch (err) {
     console.error('Layout data fetch error:', err);
     return { success: false };
@@ -617,8 +1008,8 @@ export async function fetchRegisteredEsp32DevicesAction(): Promise<Esp32DeviceIt
       apSsid: 'Sproutly-Setup',
       portalIp: '192.168.4.1',
       wifiSsid: null,
-      status: 'Online' as const,
-      lastSeen: new Date().toISOString(),
+      status: 'Offline' as const,
+      lastSeen: null,
       source: 'realtime-presence' as const,
     }));
   } catch (err) {

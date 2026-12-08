@@ -650,50 +650,52 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div className="flex items-center space-x-2 sm:space-x-3">
-              {/* Real-Time Battery Percentage Indicator (Shown across every panel when connected) */}
-              {connectedDeviceId && (
-                <div
-                  title={
-                    liveBattery.hasReading
-                      ? `Battery: ${clampedBattery}%`
-                      : 'Waiting for live battery reading...'
-                  }
-                  className="inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gray-100 border border-gray-200/60 shadow-inner shrink-0"
+              {/* Real-Time Battery Percentage Indicator (Grayscale when no device is connected) */}
+              <div
+                title={
+                  !connectedDeviceId
+                    ? 'No ESP32 device connected'
+                    : liveBattery.hasReading
+                    ? `Battery: ${clampedBattery}%`
+                    : 'Waiting for live battery reading...'
+                }
+                className={`inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gray-100 border border-gray-200/60 shadow-inner shrink-0 transition-all ${
+                  !connectedDeviceId ? 'grayscale opacity-60' : ''
+                }`}
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 32 16"
+                  className="w-6 h-3.5 sm:w-7 sm:h-4 shrink-0"
                 >
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 32 16"
-                    className="w-6 h-3.5 sm:w-7 sm:h-4 shrink-0"
-                  >
-                    <rect
-                      x="1"
-                      y="2"
-                      width="24"
-                      height="12"
-                      rx="3"
-                      fill="none"
-                      stroke="#374151"
-                      strokeWidth="1.8"
-                    />
-                    <rect x="26.5" y="5.5" width="2.5" height="5" rx="1" fill="#374151" />
-                    <rect
-                      x="3"
-                      y="4"
-                      width={batteryBarWidth}
-                      height="8"
-                      rx="1.5"
-                      fill={batteryFillColor}
-                      className="transition-all duration-500 ease-out"
-                    />
-                  </svg>
-                  <span
-                    className="text-xs font-extrabold tabular-nums"
-                    style={{ color: batteryFillColor }}
-                  >
-                    {clampedBattery}%
-                  </span>
-                </div>
-              )}
+                  <rect
+                    x="1"
+                    y="2"
+                    width="24"
+                    height="12"
+                    rx="3"
+                    fill="none"
+                    stroke="#374151"
+                    strokeWidth="1.8"
+                  />
+                  <rect x="26.5" y="5.5" width="2.5" height="5" rx="1" fill="#374151" />
+                  <rect
+                    x="3"
+                    y="4"
+                    width={connectedDeviceId ? batteryBarWidth : 0}
+                    height="8"
+                    rx="1.5"
+                    fill={connectedDeviceId ? batteryFillColor : '#9ca3af'}
+                    className="transition-all duration-500 ease-out"
+                  />
+                </svg>
+                <span
+                  className="text-xs font-extrabold tabular-nums"
+                  style={{ color: connectedDeviceId ? batteryFillColor : '#6b7280' }}
+                >
+                  {connectedDeviceId ? clampedBattery : 0}%
+                </span>
+              </div>
 
               <div className="relative flex items-center space-x-2 sm:space-x-3" ref={notificationRef}>
                 {/* Current Date Displayed Beside Notification Bell */}

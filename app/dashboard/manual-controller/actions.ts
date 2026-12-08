@@ -6,8 +6,19 @@ import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { getSavedEsp32LinkAction } from '../actions';
 
-const MANUAL_LOCK_TIMEOUT_SECONDS = 10;
+const MANUAL_LOCK_TIMEOUT_SECONDS = 100;
 const MAX_ACTIVITY_DESC_LENGTH = 200;
+
+export interface LiveSensorReading {
+  id?: string | number;
+  temperature: number;
+  soil: number;
+  sunlight: number;
+  water_lvl: number;
+  timestamp: number;
+  isoTime: string;
+  source: 'esp32-stream' | 'esp32-http';
+}
 
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
@@ -53,6 +64,61 @@ async function getActiveDeviceId(): Promise<string | null> {
   }
 }
 
+function parseRawSensorJson(raw: any): LiveSensorReading | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const payload =
+    raw.data && typeof raw.data === 'object'
+      ? raw.data
+      : raw.sensors && typeof raw.sensors === 'object'
+      ? raw.sensors
+      : raw.reading && typeof raw.reading === 'object'
+      ? raw.reading
+      : raw;
+
+  const rawTemp = payload.temperature ?? payload.temp ?? payload.t;
+  const rawSoil =
+    payload.soil ?? payload.soil_moisture ?? payload.soilMoisture ?? payload.moisture;
+  const rawSun = payload.sunlight ?? payload.sun ?? payload.light ?? payload.is_sunny;
+  const rawWater =
+    payload.water_lvl ??
+    payload.waterLvl ??
+    payload.water_level ??
+    payload.waterLevel ??
+    payload.water ??
+    payload.tank;
+
+  if (
+    rawTemp === undefined &&
+    rawSoil === undefined &&
+    rawSun === undefined &&
+    rawWater === undefined
+  ) {
+    return null;
+  }
+
+  const temperature = Number(rawTemp ?? 0);
+  const soil = Number(rawSoil ?? 0);
+  const sunlight =
+    typeof rawSun === 'boolean' ? (rawSun ? 1 : 0) : Number(rawSun ?? 0) > 0 ? 1 : 0;
+  const water_lvl = Number(rawWater ?? 0);
+
+  if (!Number.isFinite(temperature) || !Number.isFinite(soil) || !Number.isFinite(water_lvl)) {
+    return null;
+  }
+
+  const now = Date.now();
+  return {
+    temperature,
+    soil,
+    sunlight,
+    water_lvl,
+    timestamp: now,
+    isoTime: new Date(now).toISOString(),
+    source: 'esp32-http',
+  };
+}
+
 export async function getGlobalManualStateAction() {
   try {
     const supabase = getSupabase();
@@ -84,7 +150,6 @@ export async function getGlobalManualStateAction() {
       : 0;
     const elapsedSeconds = (nowMs - lastUpdatedMs) / 1000;
 
-    // 10-second idle timeout expiration check
     if (!lastUpdatedMs || elapsedSeconds > MANUAL_LOCK_TIMEOUT_SECONDS) {
       const holderIds = holders.map((h) => h.AccID);
       await supabase
@@ -118,7 +183,6 @@ export async function getGlobalManualStateAction() {
       };
     }
 
-    // Clean up any duplicate lock rows if multiple were ever set
     if (holders.length > 1) {
       const duplicateIds = holders.slice(1).map((h) => h.AccID);
       await supabase
@@ -181,7 +245,6 @@ export async function handleModeToggleAction(isManual: boolean) {
         };
       }
 
-      // Release any expired/stale locks on other accounts before taking lock
       await supabase
         .from('UserAcc')
         .update({ is_global_manual: false, manual_updated_at: null })
@@ -271,36 +334,73 @@ export async function logCareActivityAction(description: string) {
   }
 }
 
-export async function fetchTelemetryAction(selectedTimeline: string, selectedParameter: string) {
+/**
+ * Fetches only brand-new real-time sensor packets emitted after `sinceIso`
+ * (never loads historical database archives).
+ */
+export async function fetchLiveSensorReadingAction(sinceIso?: string) {
   try {
     const savedRes = await getSavedEsp32LinkAction();
-    const activeDeviceId = savedRes?.success ? savedRes.savedDevice?.deviceId ?? null : null;
+    const savedDevice = savedRes?.success ? savedRes.savedDevice ?? null : null;
+    const activeDeviceId = savedDevice?.deviceId ?? null;
 
     if (!activeDeviceId) {
       return {
         success: true,
         hasConnectedDevice: false,
         activeDeviceId: null,
-        chartHistory: [],
+        readings: [] as LiveSensorReading[],
       };
     }
 
+    // 1. If a non-captive-portal LAN IP is configured on the device, try direct HTTP first
+    const portalIp = (savedDevice?.portalIp || '').trim();
+    if (portalIp && portalIp !== '192.168.4.1') {
+      const baseUrl =
+        portalIp.startsWith('http://') || portalIp.startsWith('https://')
+          ? portalIp.replace(/\/+$/, '')
+          : `http://${portalIp}`;
+
+      for (const path of ['/sensors', '/api/sensors', '/readings', '/data', '/live']) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 1000);
+        try {
+          const res = await fetch(`${baseUrl}${path}`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const parsed = parseRawSensorJson(await res.json());
+            if (parsed) {
+              return {
+                success: true,
+                hasConnectedDevice: true,
+                activeDeviceId,
+                readings: [parsed],
+              };
+            }
+          }
+        } catch {
+          clearTimeout(timeoutId);
+        }
+      }
+    }
+
+    // 2. Otherwise read only newly arrived real-time sensor packets after `sinceIso`
     const supabase = getSupabase();
-    const nowMs = Date.now();
-
-    let offsetMs = 24 * 60 * 60 * 1000; // Default to 24h
-    if (selectedTimeline === '15m') offsetMs = 15 * 60 * 1000;
-    else if (selectedTimeline === '1h') offsetMs = 60 * 60 * 1000;
-    else if (selectedTimeline === '6h') offsetMs = 6 * 60 * 60 * 1000;
-
-    const timeAgoIso = new Date(nowMs - offsetMs).toISOString();
+    const cutoffIso =
+      sinceIso && !Number.isNaN(new Date(sinceIso).getTime())
+        ? sinceIso
+        : new Date(Date.now() - 15_000).toISOString();
 
     let query = supabase
       .from('EnvParam')
       .select('created_at, temperature, soil, sunlight, water_lvl')
-      .gte('created_at', timeAgoIso)
-      .order('created_at', { ascending: false })
-      .limit(50);
+      .gt('created_at', cutoffIso)
+      .order('created_at', { ascending: true })
+      .limit(20);
 
     if (activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
       query = query.eq('device_id', activeDeviceId);
@@ -310,50 +410,23 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
 
     if (error || !data) {
       return {
-        success: false,
+        success: true,
         hasConnectedDevice: true,
         activeDeviceId,
-        chartHistory: [],
+        readings: [] as LiveSensorReading[],
       };
     }
 
-    const envData = data.reverse();
-
-    const chartHistory = envData.map((record: any) => {
-      const date = new Date(record.created_at);
-      let val = 0;
-
-      switch (selectedParameter) {
-        case 'Temperature':
-          val = record.temperature ?? 0;
-          break;
-        case 'Soil Moisture':
-          val = record.soil ?? 0;
-          break;
-        case 'Sunlight':
-        case 'Sunlight Detection':
-          val = record.sunlight ?? 0;
-          break;
-        case 'Water Reservoir':
-          val = record.water_lvl ?? 0;
-          break;
-      }
-
+    const readings: LiveSensorReading[] = data.map((row: any) => {
+      const ts = new Date(row.created_at).getTime();
       return {
-        time:
-          selectedTimeline === '15m'
-            ? date.toLocaleTimeString('en-US', {
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-                hour12: true,
-              })
-            : date.toLocaleTimeString('en-US', {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: true,
-              }),
-        value: val,
+        temperature: Number(row.temperature ?? 0),
+        soil: Number(row.soil ?? 0),
+        sunlight: Number(row.sunlight ?? 0) > 0 ? 1 : 0,
+        water_lvl: Number(row.water_lvl ?? 0),
+        timestamp: Number.isFinite(ts) ? ts : Date.now(),
+        isoTime: row.created_at,
+        source: 'esp32-stream',
       };
     });
 
@@ -361,15 +434,73 @@ export async function fetchTelemetryAction(selectedTimeline: string, selectedPar
       success: true,
       hasConnectedDevice: true,
       activeDeviceId,
-      chartHistory,
+      readings,
     };
   } catch (err) {
-    console.error('Error fetching telemetry action:', err);
+    console.error('Error fetching live sensor stream:', err);
     return {
       success: false,
+      hasConnectedDevice: false,
+      activeDeviceId: null,
+      readings: [] as LiveSensorReading[],
+    };
+  }
+}
+
+export async function fetchTelemetryAction(selectedTimeline: string, selectedParameter: string) {
+  const liveRes = await fetchLiveSensorReadingAction();
+
+  if (!liveRes.hasConnectedDevice || !liveRes.activeDeviceId) {
+    return {
+      success: liveRes.success,
       hasConnectedDevice: false,
       activeDeviceId: null,
       chartHistory: [],
     };
   }
+
+  const chartHistory = liveRes.readings.map((reading) => {
+    let val = 0;
+    switch (selectedParameter) {
+      case 'Temperature':
+        val = reading.temperature;
+        break;
+      case 'Soil Moisture':
+        val = reading.soil;
+        break;
+      case 'Sunlight':
+      case 'Sunlight Detection':
+        val = reading.sunlight;
+        break;
+      case 'Water Reservoir':
+        val = reading.water_lvl;
+        break;
+    }
+
+    const date = new Date(reading.timestamp);
+    return {
+      timestamp: reading.timestamp,
+      time:
+        selectedTimeline === '15m'
+          ? date.toLocaleTimeString('en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: true,
+            })
+          : date.toLocaleTimeString('en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            }),
+      value: val,
+    };
+  });
+
+  return {
+    success: true,
+    hasConnectedDevice: true,
+    activeDeviceId: liveRes.activeDeviceId,
+    chartHistory,
+  };
 }

@@ -37,6 +37,7 @@ import {
   getSavedEsp32LinkAction,
   connectEsp32DeviceAction,
   disconnectEsp32DeviceAction,
+  saveSunlightExposureAction,
   type Esp32DeviceItem,
   type ExportEnvRow,
 } from './actions';
@@ -206,10 +207,9 @@ const metricConfig: Record<
   },
   Sunlight: {
     color: '#d97706',
-    unit: '',
-    domain: [0, 1],
-    ticks: [0, 1],
-    tickFormatter: (val: number) => (val === 1 ? 'Exposed' : 'Shaded'),
+    unit: 's',
+    domain: [0, (dataMax: number) => Math.max(10, Math.ceil(dataMax * 1.15))],
+    tickFormatter: (val: number) => (val <= 0 ? 'Shaded' : formatDuration(val)),
     dataKey: 'sunlight',
     getDescriptive: getDescriptiveSunlight,
     getCondition: getSunlightCondition,
@@ -227,16 +227,33 @@ const metricConfig: Record<
 };
 
 function formatDuration(totalSeconds: number): string {
-  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0m';
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = Math.floor(totalSeconds % 60);
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0s';
+  const wholeSeconds = Math.round(totalSeconds);
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const seconds = wholeSeconds % 60;
 
   if (hours > 0) {
     return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
   }
   if (minutes > 0) {
-    return `${minutes}m`;
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  }
+  return `${seconds}s`;
+}
+
+function formatLiveExposureDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0s';
+  const wholeSeconds = Math.floor(totalSeconds);
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const seconds = wholeSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
   }
   return `${seconds}s`;
 }
@@ -431,6 +448,8 @@ export default function DashboardPage() {
     sunlight_duration: null,
   });
 
+  const [liveSunlightSeconds, setLiveSunlightSeconds] = useState<number>(0);
+
   const [chartHistory, setChartHistory] = useState<any[]>([]);
   const [metricFilter, setMetricFilter] = useState<MetricKey>('Temperature');
   const [sampleWindow, setSampleWindow] = useState<SampleWindow>('20');
@@ -443,6 +462,7 @@ export default function DashboardPage() {
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
   const [isLoadingDevices, setIsLoadingDevices] = useState(false);
   const [isLinkingDevice, setIsLinkingDevice] = useState(false);
+  const [hasCompletedInitialScan, setHasCompletedInitialScan] = useState(false);
   const [realtimeDevices, setRealtimeDevices] = useState<Esp32DeviceItem[]>([]);
   const [portalDevices, setPortalDevices] = useState<Esp32DeviceItem[]>([]);
   const [savedLinkedDevice, setSavedLinkedDevice] = useState<Esp32DeviceItem | null>(null);
@@ -452,6 +472,7 @@ export default function DashboardPage() {
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
 
   const todayDateStr = useMemo(() => formatDateInputLocal(new Date()), []);
 
@@ -473,6 +494,32 @@ export default function DashboardPage() {
   const isSessionExpiredRef = useRef(false);
   const lastUserActivityRef = useRef<number>(Date.now());
   const lastActivityPingRef = useRef<number>(Date.now());
+  const activeDeviceIdRef = useRef<string | null>(activeDeviceId);
+  const liveTelemetryDeviceIdRef = useRef<string | null>(null);
+  const isLivePausedRef = useRef(isLivePaused);
+  const confirmedLiveDeviceIdRef = useRef<string | null>(null);
+  const isAutoDisconnectingRef = useRef(false);
+  const connectionEpochRef = useRef(0);
+  const hasCompletedInitialScanRef = useRef(false);
+  const sunlightExposureStartMsRef = useRef<number | null>(null);
+  const liveSunlightSecondsRef = useRef<number>(0);
+
+  useEffect(() => {
+    liveSunlightSecondsRef.current = liveSunlightSeconds;
+  }, [liveSunlightSeconds]);
+
+  useEffect(() => {
+    activeDeviceIdRef.current = activeDeviceId;
+    if (!activeDeviceId) {
+      liveTelemetryDeviceIdRef.current = null;
+      sunlightExposureStartMsRef.current = null;
+      setLiveSunlightSeconds(0);
+    }
+  }, [activeDeviceId]);
+
+  useEffect(() => {
+    isLivePausedRef.current = isLivePaused;
+  }, [isLivePaused]);
 
   const availableDevices = useMemo(() => {
     const merged = new Map<string, Esp32DeviceItem>();
@@ -492,13 +539,56 @@ export default function DashboardPage() {
     return availableDevices.some((d) => d.deviceId === savedLinkedDevice.deviceId);
   }, [savedLinkedDevice, availableDevices]);
 
+  const isDisconnected = isMounted && !loadingDb && !hasConnectedDevice;
+
+  // Ticks accumulated seconds every 1s while exposed; returns immediately to 0 when shaded
+  useEffect(() => {
+    if (!isMounted || !hasConnectedDevice || latestStats.sunlight <= 0) {
+      sunlightExposureStartMsRef.current = null;
+      setLiveSunlightSeconds(0);
+      return;
+    }
+
+    if (sunlightExposureStartMsRef.current === null) {
+      const initialOffsetMs =
+        typeof latestStats.sunlight_duration === 'number' && latestStats.sunlight_duration > 0
+          ? latestStats.sunlight_duration * 1000
+          : 0;
+      sunlightExposureStartMsRef.current = Date.now() - initialOffsetMs;
+    }
+
+    const updateElapsed = () => {
+      if (sunlightExposureStartMsRef.current === null) {
+        setLiveSunlightSeconds(0);
+        return;
+      }
+      const elapsedSec = Math.max(
+        0,
+        Math.floor((Date.now() - sunlightExposureStartMsRef.current) / 1000)
+      );
+      setLiveSunlightSeconds(elapsedSec);
+    };
+
+    updateElapsed();
+    const tickInterval = window.setInterval(updateElapsed, 1000);
+
+    return () => {
+      window.clearInterval(tickInterval);
+    };
+  }, [isMounted, hasConnectedDevice, latestStats.sunlight, latestStats.sunlight_duration]);
+
   const loadData = useCallback(
     async (force = false) => {
       if ((isFetchingRef.current && !force) || isSessionExpiredRef.current) return;
       isFetchingRef.current = true;
+      const requestEpoch = connectionEpochRef.current;
 
       try {
         const res = await fetchDashboardDataAction(metricFilter);
+        if (requestEpoch !== connectionEpochRef.current || isAutoDisconnectingRef.current) {
+          return;
+        }
+
         if (res.success) {
           const connected = Boolean(res.hasConnectedDevice && res.activeDeviceId);
           setUsername(res.username);
@@ -506,10 +596,27 @@ export default function DashboardPage() {
           setActiveDeviceId(res.activeDeviceId ?? null);
           setActiveDeviceName(res.activeDeviceName ?? null);
           if (!connected) {
+            liveTelemetryDeviceIdRef.current = null;
+            sunlightExposureStartMsRef.current = null;
+            setLiveSunlightSeconds(0);
             setSavedLinkedDevice(null);
             notifyDeviceChanged(null);
+            setLatestStats(res.latestStats);
+          } else {
+            const hasLiveCardStream =
+              liveTelemetryDeviceIdRef.current === res.activeDeviceId;
+
+            setLatestStats((prev) =>
+              hasLiveCardStream
+                ? {
+                    ...prev,
+                    plant: res.latestStats.plant,
+                    created_at: res.latestStats.created_at,
+                    sunlight_duration: res.latestStats.sunlight_duration,
+                  }
+                : res.latestStats
+            );
           }
-          setLatestStats(res.latestStats);
           setNurseryName(res.latestStats.plant || 'Letsugas');
           setChartHistory(Array.isArray(res.chartHistory) ? res.chartHistory : []);
         }
@@ -526,11 +633,13 @@ export default function DashboardPage() {
 
   const handleSelectMetric = (nextMetric: MetricKey) => {
     if (nextMetric === metricFilter) return;
-    setIsSwitchingMetric(true);
+    if (hasConnectedDevice) {
+      setIsSwitchingMetric(true);
+    }
     setMetricFilter(nextMetric);
   };
 
-  // Subscribe to Realtime Presence for ESP32 device discovery
+  // Subscribe to Realtime Presence & Broadcast for live ESP32 device discovery + live 4 cards
   useEffect(() => {
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
     const supabaseKey =
@@ -541,11 +650,36 @@ export default function DashboardPage() {
     if (!supabaseUrl || !supabaseKey) return;
 
     const browserSupabase = createClient(supabaseUrl, supabaseKey);
-    const channel = browserSupabase.channel(REALTIME_DISCOVERY_CHANNEL);
+    const channel = browserSupabase.channel(REALTIME_DISCOVERY_CHANNEL, {
+      config: {
+        broadcast: { ack: false, self: false },
+      },
+    });
+
+    let presenceUnits: Esp32DeviceItem[] = [];
+    const broadcastUnits = new Map<string, { item: Esp32DeviceItem; expiresAt: number }>();
+
+    const publishMergedLiveUnits = () => {
+      const now = Date.now();
+      const merged = new Map<string, Esp32DeviceItem>();
+
+      for (const unit of presenceUnits) {
+        merged.set(unit.deviceId, unit);
+      }
+      for (const [id, entry] of broadcastUnits.entries()) {
+        if (entry.expiresAt > now) {
+          merged.set(id, entry.item);
+        } else {
+          broadcastUnits.delete(id);
+        }
+      }
+
+      setRealtimeDevices(Array.from(merged.values()));
+    };
 
     const syncPresenceState = () => {
       const state = channel.presenceState<Record<string, any>>();
-      const liveUnits: Esp32DeviceItem[] = [];
+      const nextPresenceUnits: Esp32DeviceItem[] = [];
 
       Object.entries(state).forEach(([presenceKey, entries]) => {
         const latest =
@@ -555,7 +689,7 @@ export default function DashboardPage() {
         const deviceId = String(latest.deviceId || presenceKey || '').trim();
         if (!deviceId) return;
 
-        liveUnits.push({
+        nextPresenceUnits.push({
           deviceId,
           name: String(latest.name || `Sproutly Outdoor ESP32 (${deviceId})`),
           apSsid: String(latest.apSsid || WIFIMANAGER_PORTAL_AP),
@@ -567,63 +701,175 @@ export default function DashboardPage() {
         });
       });
 
-      setRealtimeDevices(liveUnits);
+      presenceUnits = nextPresenceUnits;
+      publishMergedLiveUnits();
+    };
+
+    const markBroadcastDeviceOnline = (payload: any) => {
+      const deviceId = String(payload?.deviceId || '').trim();
+      if (!deviceId) return;
+
+      broadcastUnits.set(deviceId, {
+        item: {
+          deviceId,
+          name: String(payload.name || 'Sproutly Outdoor ESP32'),
+          apSsid: String(payload.apSsid || WIFIMANAGER_PORTAL_AP),
+          portalIp: String(payload.portalIp || WIFIMANAGER_PORTAL_IP),
+          wifiSsid: payload.wifiSsid ? String(payload.wifiSsid) : null,
+          status: 'Online',
+          lastSeen: new Date().toISOString(),
+          source: 'realtime-presence',
+        },
+        expiresAt: Date.now() + 30000,
+      });
+
+      publishMergedLiveUnits();
     };
 
     channel
       .on('presence', { event: 'sync' }, syncPresenceState)
       .on('presence', { event: 'join' }, syncPresenceState)
       .on('presence', { event: 'leave' }, syncPresenceState)
+      .on('broadcast', { event: 'battery-live' }, ({ payload }) => {
+        markBroadcastDeviceOnline(payload);
+      })
+      .on('broadcast', { event: 'sensor-live' }, ({ payload }) => {
+        markBroadcastDeviceOnline(payload);
+
+        const currentActiveId = activeDeviceIdRef.current;
+        if (!payload || !currentActiveId) return;
+        if (payload.deviceId !== currentActiveId) return;
+
+        liveTelemetryDeviceIdRef.current = currentActiveId;
+        setLatestStats((prev) => {
+          const nextTemp =
+            typeof payload.temperature === 'number' ? payload.temperature : prev.temperature;
+          const nextSoil = typeof payload.soil === 'number' ? payload.soil : prev.soil;
+          const nextWater =
+            typeof payload.water_lvl === 'number' ? payload.water_lvl : prev.water_lvl;
+          const nextSunlight =
+            typeof payload.sunlight === 'number' ? payload.sunlight : prev.sunlight;
+
+          const wasExposed = prev.sunlight > 0 || sunlightExposureStartMsRef.current !== null;
+          const isNowExposed = nextSunlight > 0;
+
+          if (!wasExposed && isNowExposed) {
+            // Exposure started: begin ticking accumulated seconds
+            sunlightExposureStartMsRef.current = Date.now();
+            setLiveSunlightSeconds(0);
+          } else if (wasExposed && !isNowExposed) {
+            // Returned back to shaded: save accumulated seconds to EnvParam and reset to 0
+            const accumulatedSeconds =
+              sunlightExposureStartMsRef.current !== null
+                ? Math.max(1, Math.round((Date.now() - sunlightExposureStartMsRef.current) / 1000))
+                : Math.max(1, liveSunlightSecondsRef.current);
+
+            sunlightExposureStartMsRef.current = null;
+            setLiveSunlightSeconds(0);
+
+            saveSunlightExposureAction({
+              accumulatedSeconds,
+              temperature: nextTemp,
+              soil: nextSoil,
+              water_lvl: nextWater,
+            })
+              .then((saveRes) => {
+                if (saveRes?.success) {
+                  loadData(true);
+                }
+              })
+              .catch((err) => {
+                console.error('Failed to save accumulated sunlight seconds:', err);
+              });
+          }
+
+          return {
+            ...prev,
+            temperature: nextTemp,
+            soil: nextSoil,
+            sunlight: nextSunlight,
+            water_lvl: nextWater,
+          };
+        });
+      })
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'EnvParam' },
+        (payload) => {
+          const insertedDeviceId = String((payload.new as any)?.device_id || '').trim();
+          if (!insertedDeviceId || insertedDeviceId !== activeDeviceIdRef.current) return;
+          if (!isLivePausedRef.current) {
+            loadData(true);
+          }
+        }
+      )
       .subscribe();
 
+    const pruneTimer = window.setInterval(publishMergedLiveUnits, 1000);
+
     return () => {
+      window.clearInterval(pruneTimer);
       browserSupabase.removeChannel(channel);
     };
-  }, []);
+  }, [loadData]);
 
   const scanLocalWiFiManagerPortal = useCallback(async (preserveSelection = false) => {
+    const scanEpoch = connectionEpochRef.current;
+    const isInitialScan = !hasCompletedInitialScanRef.current;
     setIsLoadingDevices(true);
+
     try {
-      const [savedRes, isPortalReachable, dbDevices] = await Promise.all([
-        getSavedEsp32LinkAction(),
-        probeWiFiManagerPortal(WIFIMANAGER_PORTAL_IP),
+      const [savedRes, registeredDevices, isPortalReachable] = await Promise.all([
+        isInitialScan
+          ? getSavedEsp32LinkAction()
+          : Promise.resolve({ success: false as const, savedDevice: null }),
         fetchRegisteredEsp32DevicesAction(),
+        probeWiFiManagerPortal(WIFIMANAGER_PORTAL_IP),
       ]);
 
-      if (savedRes.success) {
+      if (scanEpoch !== connectionEpochRef.current) return;
+
+      if (isInitialScan && savedRes.success) {
         setSavedLinkedDevice(savedRes.savedDevice || null);
       }
 
-      const detectedPortals: Esp32DeviceItem[] = isPortalReachable
-        ? [
-            {
-              deviceId: 'ESP32-WIFIMANAGER-AP',
-              name: 'Sproutly WiFiManager Captive Portal',
-              apSsid: WIFIMANAGER_PORTAL_AP,
-              portalIp: WIFIMANAGER_PORTAL_IP,
-              wifiSsid: null,
-              status: 'Captive Portal Active',
-              lastSeen: new Date().toISOString(),
-              source: 'wifimanager-portal',
-            },
-          ]
-        : [];
+      const liveRegisteredDevices = registeredDevices.filter((d) => d.status === 'Online');
+      const detectedPortals: Esp32DeviceItem[] = [...liveRegisteredDevices];
 
-      const combinedDevices = [...detectedPortals, ...dbDevices];
-      setPortalDevices(combinedDevices);
+      if (isPortalReachable) {
+        detectedPortals.push({
+          deviceId: 'ESP32-WIFIMANAGER-AP',
+          name: 'Sproutly WiFiManager Captive Portal',
+          apSsid: WIFIMANAGER_PORTAL_AP,
+          portalIp: WIFIMANAGER_PORTAL_IP,
+          wifiSsid: null,
+          status: 'Captive Portal Active',
+          lastSeen: new Date().toISOString(),
+          source: 'wifimanager-portal',
+        });
+      }
+
+      setPortalDevices(detectedPortals);
 
       if (!preserveSelection) {
-        const firstTarget = savedRes.savedDevice || combinedDevices[0] || null;
+        const firstTarget = detectedPortals[0] || null;
         if (firstTarget) {
           setSelectedDeviceId(firstTarget.deviceId);
           setOutdoorWifiSsid(firstTarget.wifiSsid || '');
+        } else {
+          setSelectedDeviceId('');
+          setOutdoorWifiSsid('');
         }
       }
     } catch (err) {
-      console.error('Error scanning WiFiManager portal and registered devices:', err);
+      console.error('Error scanning WiFiManager portal:', err);
       setPortalDevices([]);
     } finally {
       setIsLoadingDevices(false);
+      if (isInitialScan) {
+        hasCompletedInitialScanRef.current = true;
+        setHasCompletedInitialScan(true);
+      }
     }
   }, []);
 
@@ -656,15 +902,10 @@ export default function DashboardPage() {
     };
     window.addEventListener('keydown', handleKeyDown);
 
-    const pollId = window.setInterval(() => {
-      scanLocalWiFiManagerPortal(true);
-    }, 5000);
-
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      window.clearInterval(pollId);
     };
-  }, [isConnectModalOpen, scanLocalWiFiManagerPortal]);
+  }, [isConnectModalOpen]);
 
   const handleOpenConnectModal = () => {
     setConnectFeedback(null);
@@ -682,8 +923,13 @@ export default function DashboardPage() {
     const targetDevice = availableDevices.find((d) => d.deviceId === selectedDeviceId);
     if (!targetDevice) return;
 
+    connectionEpochRef.current += 1;
+    liveTelemetryDeviceIdRef.current = null;
+    sunlightExposureStartMsRef.current = null;
+    setLiveSunlightSeconds(0);
     setIsLinkingDevice(true);
     setConnectFeedback(null);
+    setOfflineNotice(null);
 
     try {
       const res = await connectEsp32DeviceAction({
@@ -724,19 +970,37 @@ export default function DashboardPage() {
   };
 
   const handleDisconnectEsp32 = async () => {
+    connectionEpochRef.current += 1;
+    liveTelemetryDeviceIdRef.current = null;
+    sunlightExposureStartMsRef.current = null;
+    setLiveSunlightSeconds(0);
     setIsLinkingDevice(true);
     setConnectFeedback(null);
+
+    clearClientConnectedDeviceCookie();
+    notifyDeviceChanged(null);
+    confirmedLiveDeviceIdRef.current = null;
+    setSavedLinkedDevice(null);
+    setActiveDeviceId(null);
+    setActiveDeviceName(null);
+    setHasConnectedDevice(false);
+    setSelectedDeviceId('');
+    setOutdoorWifiSsid('');
+    setChartHistory([]);
+    setLatestStats({
+      temperature: 0,
+      soil: 0,
+      sunlight: 0,
+      water_lvl: 0,
+      plant: 'Letsugas',
+      created_at: null,
+      sunlight_duration: null,
+    });
+
     try {
       const res = await disconnectEsp32DeviceAction();
+      await loadData(true);
       if (res.success) {
-        clearClientConnectedDeviceCookie();
-        notifyDeviceChanged(null);
-        setSavedLinkedDevice(null);
-        setActiveDeviceId(null);
-        setActiveDeviceName(null);
-        setHasConnectedDevice(false);
-        setChartHistory([]);
-        await loadData(true);
         setConnectFeedback({
           type: 'success',
           text: 'Device disconnected.',
@@ -746,6 +1010,79 @@ export default function DashboardPage() {
       setIsLinkingDevice(false);
     }
   };
+
+  const performAutoDisconnect = useCallback(
+    async (device: Esp32DeviceItem) => {
+      if (isAutoDisconnectingRef.current) return;
+      isAutoDisconnectingRef.current = true;
+      connectionEpochRef.current += 1;
+      liveTelemetryDeviceIdRef.current = null;
+      sunlightExposureStartMsRef.current = null;
+      setLiveSunlightSeconds(0);
+      setIsLinkingDevice(true);
+
+      const message = `${device.name} (${device.deviceId}) went offline and was automatically disconnected.`;
+
+      clearClientConnectedDeviceCookie();
+      notifyDeviceChanged(null);
+      confirmedLiveDeviceIdRef.current = null;
+      setSavedLinkedDevice(null);
+      setActiveDeviceId(null);
+      setActiveDeviceName(null);
+      setHasConnectedDevice(false);
+      setSelectedDeviceId('');
+      setOutdoorWifiSsid('');
+      setChartHistory([]);
+      setLatestStats({
+        temperature: 0,
+        soil: 0,
+        sunlight: 0,
+        water_lvl: 0,
+        plant: 'Letsugas',
+        created_at: null,
+        sunlight_duration: null,
+      });
+      setConnectFeedback({ type: 'error', text: message });
+      setOfflineNotice(message);
+
+      try {
+        await disconnectEsp32DeviceAction();
+      } catch {
+        // Continue clearing local state even if the server cookie call fails
+      } finally {
+        isAutoDisconnectingRef.current = false;
+        await loadData(true);
+        setIsLinkingDevice(false);
+      }
+    },
+    [loadData]
+  );
+
+  useEffect(() => {
+    if (!savedLinkedDevice) {
+      confirmedLiveDeviceIdRef.current = null;
+      return;
+    }
+
+    if (isLinkedDeviceLive) {
+      confirmedLiveDeviceIdRef.current = savedLinkedDevice.deviceId;
+      setOfflineNotice(null);
+      return;
+    }
+
+    if (!hasCompletedInitialScan) return;
+
+    const disconnectGraceMs =
+      confirmedLiveDeviceIdRef.current === savedLinkedDevice.deviceId ? 20000 : 10000;
+
+    const disconnectTimer = window.setTimeout(() => {
+      performAutoDisconnect(savedLinkedDevice);
+    }, disconnectGraceMs);
+
+    return () => {
+      window.clearTimeout(disconnectTimer);
+    };
+  }, [savedLinkedDevice, isLinkedDeviceLive, hasCompletedInitialScan, performAutoDisconnect]);
 
   const loadExportPreview = useCallback(
     async (rangeType: ExportRangeType, start: string, end: string) => {
@@ -809,6 +1146,7 @@ export default function DashboardPage() {
   };
 
   const handleOpenExportModal = () => {
+    if (!hasConnectedDevice) return;
     const now = new Date();
     const todayStr = formatDateInputLocal(now);
     setExportRangeType('today');
@@ -836,20 +1174,16 @@ export default function DashboardPage() {
     const tempStats = calcStats(exportRows.map((r) => Number(r.temperature) || 0));
     const soilStats = calcStats(exportRows.map((r) => Number(r.soil) || 0));
     const waterStats = calcStats(exportRows.map((r) => Number(r.water_lvl) || 0));
-    const exposedCount = exportRows.filter((r) => Number(r.sunlight) > 0).length;
-    const sunlightPct = Number(((exposedCount / exportRows.length) * 100).toFixed(1));
-    const sunlightPeak = exposedCount > 0 ? 100 : 0;
-
-    let sunlightDurationSec = 0;
-    for (let i = 0; i < exportRows.length - 1; i++) {
-      if (Number(exportRows[i].sunlight) > 0) {
-        const t0 = Date.parse(exportRows[i].created_at);
-        const t1 = Date.parse(exportRows[i + 1].created_at);
-        if (!Number.isNaN(t0) && !Number.isNaN(t1) && t1 > t0) {
-          sunlightDurationSec += Math.round((t1 - t0) / 1000);
-        }
-      }
-    }
+    const exposedRows = exportRows.filter((r) => Number(r.sunlight) > 0);
+    const exposedCount = exposedRows.length;
+    const sunlightDurationSec = exposedRows.reduce(
+      (sum, r) => sum + Math.max(0, Math.round(Number(r.sunlight) || 0)),
+      0
+    );
+    const sunlightAvgSec =
+      exposedCount > 0 ? Number((sunlightDurationSec / exposedCount).toFixed(1)) : 0;
+    const sunlightPeakSec =
+      exposedCount > 0 ? Math.max(...exposedRows.map((r) => Number(r.sunlight) || 0)) : 0;
 
     const allBarCharts: SingleAvgBarChartSpec[] = [
       {
@@ -874,10 +1208,10 @@ export default function DashboardPage() {
         key: 'Sunlight',
         title: 'Sunlight Exposure Average',
         color: '#d97706',
-        unit: '%',
-        peak: sunlightPeak,
-        avg: sunlightPct,
-        scaleMax: sunlightPeak > 0 ? sunlightPeak : 100,
+        unit: 's',
+        peak: sunlightPeakSec,
+        avg: sunlightAvgSec,
+        scaleMax: sunlightPeakSec > 0 ? sunlightPeakSec : 1,
       },
       {
         key: 'Water Tank',
@@ -896,7 +1230,8 @@ export default function DashboardPage() {
       soilStats,
       waterStats,
       exposedCount,
-      sunlightPct,
+      sunlightAvgSec,
+      sunlightPeakSec,
       sunlightDurationSec,
       allBarCharts,
     };
@@ -953,9 +1288,9 @@ export default function DashboardPage() {
           <div class="stat-card">
             <div class="stat-title">Sunlight Exposure</div>
             <div class="stat-grid">
-              <div><span>Exposed Logs</span><strong>${exportAnalytics.exposedCount}</strong></div>
-              <div><span>Exposure Share</span><strong style="color:#d97706;">${exportAnalytics.sunlightPct}%</strong></div>
-              <div><span>Est. Duration</span><strong>${formatDuration(exportAnalytics.sunlightDurationSec)}</strong></div>
+              <div><span>Sessions</span><strong>${exportAnalytics.exposedCount}</strong></div>
+              <div><span>Avg Session</span><strong style="color:#d97706;">${formatDuration(exportAnalytics.sunlightAvgSec)}</strong></div>
+              <div><span>Total Duration</span><strong>${formatDuration(exportAnalytics.sunlightDurationSec)}</strong></div>
             </div>
           </div>
         `
@@ -968,19 +1303,19 @@ export default function DashboardPage() {
                 : exportMetric === 'Water Tank'
                 ? { ...exportAnalytics.waterStats, unit: '%', color: '#0369a1' }
                 : {
-                    min: exportRows.some((r) => r.sunlight === 0) ? 0 : 1,
-                    avg: exportAnalytics.sunlightPct,
-                    max: exportRows.some((r) => r.sunlight > 0) ? 1 : 0,
-                    unit: '% exposed',
+                    min: 0,
+                    avg: exportAnalytics.sunlightAvgSec,
+                    max: exportAnalytics.sunlightPeakSec,
+                    unit: 's',
                     color: '#d97706',
                   };
             return `
               <div class="stat-card" style="grid-column: span 2;">
                 <div class="stat-title">${escapeHtml(exportMetric)} Summary</div>
                 <div class="stat-grid">
-                  <div><span>Lowest</span><strong>${s.min}${exportMetric === 'Sunlight' ? '' : s.unit}</strong></div>
+                  <div><span>Lowest</span><strong>${s.min}${s.unit}</strong></div>
                   <div><span>Average</span><strong style="color:${s.color};">${s.avg}${s.unit}</strong></div>
-                  <div><span>Highest</span><strong>${s.max}${exportMetric === 'Sunlight' ? '' : s.unit}</strong></div>
+                  <div><span>Highest</span><strong>${s.max}${s.unit}</strong></div>
                 </div>
               </div>
             `;
@@ -1005,7 +1340,8 @@ export default function DashboardPage() {
         {
           key: 'Sunlight' as MetricKey,
           header: 'Sunlight',
-          renderCell: (r: ExportEnvRow) => (r.sunlight > 0 ? 'Exposed' : 'Shaded'),
+          renderCell: (r: ExportEnvRow) =>
+            r.sunlight > 0 ? `Exposed (${formatDuration(r.sunlight)})` : 'Shaded (0s)',
         },
         {
           key: 'Water Tank' as MetricKey,
@@ -1114,13 +1450,20 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const clearSessionDeviceState = () => {
+      connectionEpochRef.current += 1;
+      liveTelemetryDeviceIdRef.current = null;
+      sunlightExposureStartMsRef.current = null;
+      setLiveSunlightSeconds(0);
       clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
       notifyDeviceChanged(null);
+      confirmedLiveDeviceIdRef.current = null;
       setSavedLinkedDevice(null);
       setActiveDeviceId(null);
       setActiveDeviceName(null);
       setHasConnectedDevice(false);
+      setSelectedDeviceId('');
+      setOutdoorWifiSsid('');
       setChartHistory([]);
       setIsConnectModalOpen(false);
       setIsExportModalOpen(false);
@@ -1193,12 +1536,13 @@ export default function DashboardPage() {
 
     const intervalId = setInterval(() => {
       loadData();
-    }, 5000);
+    }, 300000);
 
     return () => clearInterval(intervalId);
   }, [loadData, isLivePaused]);
 
   const startEditing = () => {
+    if (!hasConnectedDevice) return;
     setTempName(nurseryName);
     setIsEditingName(true);
   };
@@ -1243,7 +1587,7 @@ export default function DashboardPage() {
     tickFormatter,
     getDescriptive,
   } = activeConfig;
-  const graphColor = conditionMap[metricFilter].hex;
+  const graphColor = isDisconnected ? '#6b7280' : conditionMap[metricFilter].hex;
 
   const latestReadingLabel = useMemo(() => {
     if (!isMounted || !latestStats.created_at) return null;
@@ -1258,6 +1602,16 @@ export default function DashboardPage() {
     });
   }, [isMounted, latestStats.created_at]);
 
+  const disconnectedPlaceholderChartData = useMemo(
+    () => [
+      { time: '--:--', value: 0 },
+      { time: '--:--', value: 0 },
+      { time: '--:--', value: 0 },
+      { time: '--:--', value: 0 },
+    ],
+    []
+  );
+
   const filteredChartData = useMemo(() => {
     const normalized = chartHistory
       .map((item) => {
@@ -1267,9 +1621,7 @@ export default function DashboardPage() {
           ...item,
           value:
             metricFilter === 'Sunlight'
-              ? numericVal > 0
-                ? 1
-                : 0
+              ? Math.max(0, Math.round(numericVal))
               : Number(numericVal.toFixed(1)),
         };
       })
@@ -1309,6 +1661,8 @@ export default function DashboardPage() {
     });
   }, [chartHistory, metricFilter, sampleWindow]);
 
+  const displayedChartData = isDisconnected ? disconnectedPlaceholderChartData : filteredChartData;
+
   const chartSummary = useMemo(() => {
     if (filteredChartData.length === 0) return null;
 
@@ -1321,46 +1675,34 @@ export default function DashboardPage() {
 
       for (let i = 0; i < filteredChartData.length; i++) {
         const point = filteredChartData[i];
-        const isExposed = point.value === 1;
+        const savedSeconds = Number(point.value) || 0;
+        const isExposed = savedSeconds > 0;
 
         if (isExposed) {
           exposedReadings++;
-          if (i === 0 || filteredChartData[i - 1].value === 0) {
-            exposureEpisodes++;
-          }
+          exposureEpisodes++;
+          sunlightSeconds += savedSeconds;
         } else {
           shadedReadings++;
-        }
-
-        if (typeof point.intervalSeconds === 'number' && point.intervalSeconds > 0) {
-          if (isExposed) {
-            sunlightSeconds += point.intervalSeconds;
-          } else {
+          if (typeof point.intervalSeconds === 'number' && point.intervalSeconds > 0) {
             shadedSeconds += point.intervalSeconds;
           }
         }
       }
 
-      const effectiveSunlightSeconds =
-        sunlightSeconds > 0
-          ? sunlightSeconds
-          : typeof latestStats.sunlight_duration === 'number' && latestStats.sunlight_duration > 0
-          ? latestStats.sunlight_duration
-          : 0;
-
-      const totalTrackedSeconds = effectiveSunlightSeconds + shadedSeconds;
+      const totalTrackedSeconds = sunlightSeconds + shadedSeconds;
       const exposureFrequencyPct =
         totalTrackedSeconds > 0
-          ? Math.round((effectiveSunlightSeconds / totalTrackedSeconds) * 100)
+          ? Math.round((sunlightSeconds / totalTrackedSeconds) * 100)
           : Math.round((exposedReadings / filteredChartData.length) * 100);
 
       const latestIsExposed = latestStats.sunlight > 0;
 
       return {
         isSunlight: true as const,
-        sunlightSeconds: effectiveSunlightSeconds,
+        sunlightSeconds,
         shadedSeconds,
-        hasDurationData: totalTrackedSeconds > 0,
+        hasDurationData: sunlightSeconds > 0 || shadedSeconds > 0,
         exposureEpisodes,
         exposedReadings,
         shadedReadings,
@@ -1380,9 +1722,10 @@ export default function DashboardPage() {
       avg,
       max,
     };
-  }, [filteredChartData, metricFilter, latestStats.sunlight, latestStats.sunlight_duration]);
+  }, [filteredChartData, metricFilter, latestStats.sunlight]);
 
   const effectiveReadingStyle = isMounted ? readingStyle : 'Statistical';
+  const isSunExposed = latestStats.sunlight > 0;
 
   const tempText =
     !isMounted || loadingDb
@@ -1400,9 +1743,9 @@ export default function DashboardPage() {
     !isMounted || loadingDb
       ? '...'
       : effectiveReadingStyle === 'Statistical'
-      ? latestStats.sunlight > 0
-        ? '1'
-        : '0'
+      ? isDisconnected || !isSunExposed
+        ? '0s'
+        : formatLiveExposureDuration(liveSunlightSeconds)
       : getDescriptiveSunlight(latestStats.sunlight);
   const waterText =
     !isMounted || loadingDb
@@ -1426,8 +1769,6 @@ export default function DashboardPage() {
   const clampedSoil = Math.min(Math.max(latestStats.soil, 0), 100);
   const soilWaveY = Number((100 - clampedSoil * 0.72).toFixed(2));
 
-  const isSunExposed = latestStats.sunlight > 0;
-
   const clampedWater = Math.min(Math.max(latestStats.water_lvl, 0), 100);
   const tankWaterHeight = Number(((clampedWater / 100) * 62).toFixed(2));
   const tankWaterY = Number((82 - tankWaterHeight).toFixed(2));
@@ -1439,25 +1780,22 @@ export default function DashboardPage() {
   );
 
   const renderCustomTooltip = ({ active, payload, label }: any) => {
-    if (!active || !payload || !payload.length) return null;
-    const point = payload[0].payload;
+    if (isDisconnected || !active || !payload || !payload.length) return null;
     const rawVal = Number(payload[0].value);
     const isSunlightMetric = metricFilter === 'Sunlight';
-    const isExposed = isSunlightMetric && rawVal === 1;
+    const isExposed = isSunlightMetric && rawVal > 0;
 
     const dotColor = isSunlightMetric ? (isExposed ? '#d97706' : '#475569') : graphColor;
     const formattedStat = isSunlightMetric
       ? isExposed
-        ? 'Exposed'
-        : 'Shaded'
+        ? `Exposed · ${formatDuration(rawVal)}`
+        : 'Shaded · 0s'
       : `${rawVal}${graphUnit}`;
     const descriptiveLabel = getDescriptive(rawVal);
 
     return (
       <div className="bg-white/95 backdrop-blur-sm border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-lg text-xs space-y-1">
-        <p className="text-gray-400 font-medium">
-          {isSunlightMetric && point?.nextTime ? `${label} → ${point.nextTime}` : label}
-        </p>
+        <p className="text-gray-400 font-medium">{label}</p>
         <div className="flex items-center space-x-2">
           <span
             className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -1471,9 +1809,9 @@ export default function DashboardPage() {
             className="text-[11px] font-semibold pt-1 border-t border-gray-100"
             style={{ color: isExposed ? '#d97706' : '#475569' }}
           >
-            {typeof point?.intervalSeconds === 'number' && point.intervalSeconds > 0
-              ? `${isExposed ? 'Sunlight exposure' : 'Shaded'} interval: ${formatDuration(point.intervalSeconds)}`
-              : 'Latest EnvParam reading'}
+            {isExposed
+              ? `Saved exposure duration: ${formatDuration(rawVal)}`
+              : 'Returned to shaded (0s)'}
           </p>
         )}
       </div>
@@ -1575,9 +1913,7 @@ export default function DashboardPage() {
                     >
                       Available ESP32 Devices
                     </h2>
-                    <p className="text-xs text-gray-500">
-                      Select a live ESP32 to filter dashboard EnvParam readings
-                    </p>
+                    <p className="text-xs text-gray-500"></p>
                   </div>
                 </div>
 
@@ -1689,19 +2025,9 @@ export default function DashboardPage() {
                               </div>
 
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600">
-                                <span>
-                                  Portal AP:{' '}
-                                  <strong className="font-mono text-gray-800">{device.apSsid}</strong>
-                                </span>
-                                <span>
-                                  Portal IP:{' '}
-                                  <strong className="font-mono text-gray-800">
-                                    {device.portalIp}
-                                  </strong>
-                                </span>
                                 {device.wifiSsid && (
                                   <span>
-                                    2.4 GHz Wi-Fi:{' '}
+                                    Wi-Fi:{' '}
                                     <strong className="text-gray-800">{device.wifiSsid}</strong>
                                   </span>
                                 )}
@@ -2051,19 +2377,19 @@ export default function DashboardPage() {
                             </span>
                             <div className="grid grid-cols-3 gap-2 text-center">
                               <div className="bg-gray-50 rounded-lg py-1.5">
-                                <span className="text-[10px] text-gray-400 block">Exposed Logs</span>
+                                <span className="text-[10px] text-gray-400 block">Sessions</span>
                                 <span className="text-sm font-extrabold text-gray-900">
                                   {exportAnalytics.exposedCount}
                                 </span>
                               </div>
                               <div className="bg-amber-50/70 rounded-lg py-1.5">
-                                <span className="text-[10px] text-amber-700 block">Exposure Share</span>
+                                <span className="text-[10px] text-amber-700 block">Avg Session</span>
                                 <span className="text-sm font-extrabold text-[#d97706]">
-                                  {exportAnalytics.sunlightPct}%
+                                  {formatDuration(exportAnalytics.sunlightAvgSec)}
                                 </span>
                               </div>
                               <div className="bg-gray-50 rounded-lg py-1.5">
-                                <span className="text-[10px] text-gray-400 block">Est. Duration</span>
+                                <span className="text-[10px] text-gray-400 block">Total Duration</span>
                                 <span className="text-sm font-extrabold text-gray-900">
                                   {formatDuration(exportAnalytics.sunlightDurationSec)}
                                 </span>
@@ -2226,95 +2552,104 @@ export default function DashboardPage() {
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">{username}</h1>
           <div className="flex items-center space-x-3 mt-1 flex-wrap gap-y-2">
             <span className="text-sm font-medium text-gray-500">Live Environment</span>
-            {hasConnectedDevice && (
-              <>
-                {!isEditingName ? (
-                  <div className="flex items-center space-x-2 relative z-10">
-                    <button
-                      type="button"
-                      onClick={startEditing}
-                      className="flex items-center gap-1 text-xs font-bold bg-green-100 text-green-700 hover:bg-green-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer"
-                    >
-                      <svg
-                        aria-hidden="true"
-                        className="w-3.5 h-3.5 shrink-0"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2.2}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"
-                        />
-                      </svg>
-                      <span>Edit</span>
-                    </button>
-                    <span className="text-sm text-gray-700 font-mono font-semibold bg-white border border-gray-200 px-2 py-0.5 rounded shadow-sm">
-                      {nurseryName}
-                    </span>
-                  </div>
-                ) : (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      handleSaveName();
-                    }}
-                    className="flex items-center space-x-2"
+            {!isEditingName ? (
+              <div
+                className={`flex items-center space-x-2 relative z-10 transition-all ${
+                  isDisconnected ? 'grayscale opacity-55 pointer-events-none select-none' : ''
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={startEditing}
+                  disabled={isDisconnected}
+                  className="flex items-center gap-1 text-xs font-bold bg-green-100 text-green-700 hover:bg-green-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer"
+                >
+                  <svg
+                    aria-hidden="true"
+                    className="w-3.5 h-3.5 shrink-0"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
                   >
-                    <input
-                      type="text"
-                      value={tempName}
-                      onChange={(e) => setTempName(e.target.value)}
-                      className="text-sm font-mono font-semibold px-2 py-1 border border-green-500 rounded focus:outline-none focus:ring-1 focus:ring-green-500 bg-white"
-                      autoFocus
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"
                     />
-                    <button
-                      type="submit"
-                      className="text-xs font-bold bg-black text-white px-3 py-1.5 rounded-md hover:bg-gray-800 transition-colors"
-                    >
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCancelEdit}
-                      className="text-xs font-bold bg-gray-200 text-gray-700 px-3 py-1.5 rounded-md hover:bg-gray-300 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                  </form>
-                )}
-              </>
+                  </svg>
+                  <span>Edit</span>
+                </button>
+                <span className="text-sm text-gray-700 font-mono font-semibold bg-white border border-gray-200 px-2 py-0.5 rounded shadow-sm">
+                  {nurseryName}
+                </span>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSaveName();
+                }}
+                className="flex items-center space-x-2"
+              >
+                <input
+                  type="text"
+                  value={tempName}
+                  onChange={(e) => setTempName(e.target.value)}
+                  className="text-sm font-mono font-semibold px-2 py-1 border border-green-500 rounded focus:outline-none focus:ring-1 focus:ring-green-500 bg-white"
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="text-xs font-bold bg-black text-white px-3 py-1.5 rounded-md hover:bg-gray-800 transition-colors"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelEdit}
+                  className="text-xs font-bold bg-gray-200 text-gray-700 px-3 py-1.5 rounded-md hover:bg-gray-300 transition-colors"
+                >
+                  Cancel
+                </button>
+              </form>
             )}
           </div>
         </div>
 
         {/* Action Buttons: Export Data + Connect Device */}
         <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
-          {isMounted && hasConnectedDevice && (
-            <button
-              type="button"
-              onClick={handleOpenExportModal}
-              className="inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-white text-gray-800 border border-gray-200 hover:bg-gray-50 transition-colors shadow-xs cursor-pointer"
+          <button
+            type="button"
+            onClick={handleOpenExportModal}
+            disabled={!hasConnectedDevice}
+            title={
+              hasConnectedDevice
+                ? 'Export EnvParam report as PDF'
+                : 'Connect an ESP32 device to export data'
+            }
+            className={`inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-white text-gray-800 border border-gray-200 transition-all shadow-xs ${
+              hasConnectedDevice
+                ? 'hover:bg-gray-50 cursor-pointer'
+                : 'grayscale opacity-50 cursor-not-allowed'
+            }`}
+          >
+            <svg
+              aria-hidden="true"
+              className="w-4 h-4 shrink-0 text-[#1da055]"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2.2}
             >
-              <svg
-                aria-hidden="true"
-                className="w-4 h-4 shrink-0 text-[#1da055]"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2.2}
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                />
-              </svg>
-              <span>Export Data</span>
-            </button>
-          )}
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+              />
+            </svg>
+            <span>Export Data</span>
+          </button>
 
           <button
             type="button"
@@ -2350,554 +2685,646 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* NO DEVICE CONNECTED FALLBACK */}
-      {isMounted && !loadingDb && !hasConnectedDevice ? (
-        <div className="bg-white border border-dashed border-gray-300 rounded-2xl p-8 sm:p-14 text-center shadow-xs flex flex-col items-center justify-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-100 text-[#1da055] flex items-center justify-center">
-            <svg
-              className="w-7 h-7"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={2}
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.14 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0"
-              />
-            </svg>
-          </div>
-          <div className="space-y-1.5 max-w-md">
-            <h2 className="text-lg sm:text-xl font-extrabold text-gray-900">
-              No Device Connected
-            </h2>
-            <p className="text-xs sm:text-sm text-gray-500 leading-relaxed">
-              There is currently no device connected, please connect your device to display data.
-            </p>
-          </div>
+      {isMounted && offlineNotice && !hasConnectedDevice && (
+        <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-gray-100 border border-gray-300 text-gray-700 text-xs sm:text-sm font-semibold">
+          <span>{offlineNotice}</span>
           <button
             type="button"
-            onClick={handleOpenConnectModal}
-            className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#1da055] text-white hover:bg-[#178746] transition-colors shadow-xs cursor-pointer"
+            onClick={() => setOfflineNotice(null)}
+            className="text-gray-500 hover:text-gray-900 font-bold cursor-pointer"
+            aria-label="Dismiss offline notice"
           >
-            <span>Connect Device</span>
+            ✕
           </button>
         </div>
-      ) : (
-        <>
-          {/* FOUR METRIC CARDS (Saved every 5 mins in EnvParam) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-            {/* 1. TEMPERATURE CARD */}
-            <button
-              type="button"
-              onClick={() => handleSelectMetric('Temperature')}
-              aria-pressed={metricFilter === 'Temperature'}
-              className={`relative text-left ${tempCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
-                metricFilter === 'Temperature'
-                  ? `ring-4 ${tempCondition.ringClass} scale-[1.01]`
-                  : 'opacity-90 hover:opacity-100'
-              }`}
-            >
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 120 100"
-                className="absolute right-1 bottom-0 h-28 w-28 pointer-events-none select-none opacity-25"
-              >
-                <rect
-                  x="68"
-                  y="14"
-                  width="16"
-                  height="54"
-                  rx="8"
-                  fill="none"
-                  stroke="white"
-                  strokeWidth="3.5"
-                />
-                <circle cx="76" cy="74" r="14" fill="none" stroke="white" strokeWidth="3.5" />
-                <circle cx="76" cy="74" r="9.5" fill="white" />
-                <rect
-                  x="72"
-                  y={mercuryY}
-                  width="8"
-                  height={mercuryHeight}
-                  rx="4"
-                  fill="white"
-                  className="transition-all duration-700 ease-out"
-                />
-                <line x1="89" y1="24" x2="96" y2="24" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="89" y1="36" x2="94" y2="36" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="89" y1="48" x2="96" y2="48" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                {latestStats.temperature >= 28 && (
-                  <g stroke="white" strokeWidth="2.5" fill="none" strokeLinecap="round">
-                    <path d="M46 28 Q 41 36, 46 44 T 46 60" />
-                    <path d="M55 24 Q 50 32, 55 40 T 55 56" />
-                  </g>
-                )}
-              </svg>
+      )}
 
-              <div className="relative z-10 flex items-center justify-between w-full">
-                <div className="flex items-center space-x-2">
-                  <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
-                  {isMounted && !loadingDb && (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
-                      {tempCondition.label}
-                    </span>
-                  )}
-                </div>
-                <Image
-                  src="/assets/temperature.svg"
-                  alt=""
-                  width={16}
-                  height={16}
-                  className="w-4 h-4 opacity-85 shrink-0"
-                />
-              </div>
-              <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(tempText)}`}>
-                {tempText}
-              </span>
-            </button>
+      {/* FOUR METRIC CARDS (Grayscale when no ESP32 is connected) */}
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 transition-all duration-500 ${
+          isDisconnected ? 'grayscale opacity-75' : ''
+        }`}
+      >
+        {/* 1. TEMPERATURE CARD */}
+        <button
+          type="button"
+          onClick={() => handleSelectMetric('Temperature')}
+          aria-pressed={metricFilter === 'Temperature'}
+          className={`relative text-left ${
+            isDisconnected ? 'bg-gray-500' : tempCondition.bgClass
+          } text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
+            metricFilter === 'Temperature'
+              ? `ring-4 ${isDisconnected ? 'ring-gray-400/50' : tempCondition.ringClass} scale-[1.01]`
+              : 'opacity-90 hover:opacity-100'
+          }`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 120 100"
+            className="absolute right-1 bottom-0 h-28 w-28 pointer-events-none select-none opacity-25"
+          >
+            <rect
+              x="68"
+              y="14"
+              width="16"
+              height="54"
+              rx="8"
+              fill="none"
+              stroke="white"
+              strokeWidth="3.5"
+            />
+            <circle cx="76" cy="74" r="14" fill="none" stroke="white" strokeWidth="3.5" />
+            <circle cx="76" cy="74" r="9.5" fill="white" />
+            <rect
+              x="72"
+              y={mercuryY}
+              width="8"
+              height={mercuryHeight}
+              rx="4"
+              fill="white"
+              className="transition-all duration-700 ease-out"
+            />
+            <line x1="89" y1="24" x2="96" y2="24" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+            <line x1="89" y1="36" x2="94" y2="36" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+            <line x1="89" y1="48" x2="96" y2="48" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+            {latestStats.temperature >= 28 && (
+              <g stroke="white" strokeWidth="2.5" fill="none" strokeLinecap="round">
+                <path d="M46 28 Q 41 36, 46 44 T 46 60" />
+                <path d="M55 24 Q 50 32, 55 40 T 55 56" />
+              </g>
+            )}
+          </svg>
 
-            {/* 2. SOIL MOISTURE CARD */}
-            <button
-              type="button"
-              onClick={() => handleSelectMetric('Soil Moisture')}
-              aria-pressed={metricFilter === 'Soil Moisture'}
-              className={`relative text-left ${soilCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
-                metricFilter === 'Soil Moisture'
-                  ? `ring-4 ${soilCondition.ringClass} scale-[1.01]`
-                  : 'opacity-90 hover:opacity-100'
-              }`}
-            >
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 200 100"
-                preserveAspectRatio="none"
-                className="absolute inset-0 w-full h-full pointer-events-none select-none opacity-25"
-              >
-                <path
-                  d={`M 0 ${soilWaveY} Q 50 ${soilWaveY - 8}, 100 ${soilWaveY} T 200 ${soilWaveY} L 200 100 L 0 100 Z`}
-                  fill="white"
-                  className="transition-all duration-700 ease-out"
-                />
-                <circle cx="145" cy="84" r="2.5" fill="white" opacity="0.6" />
-                <circle cx="168" cy="78" r="3" fill="white" opacity="0.5" />
-                <circle cx="182" cy="88" r="2" fill="white" opacity="0.7" />
-              </svg>
-
-              <div className="relative z-10 flex items-center justify-between w-full">
-                <div className="flex items-center space-x-2">
-                  <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
-                  {isMounted && !loadingDb && (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
-                      {soilCondition.label}
-                    </span>
-                  )}
-                </div>
-                <Image
-                  src="/assets/soil-moisture.svg"
-                  alt=""
-                  width={16}
-                  height={16}
-                  className="w-4 h-4 opacity-85 shrink-0"
-                />
-              </div>
-              <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(soilText)}`}>
-                {soilText}
-              </span>
-            </button>
-
-            {/* 3. SUNLIGHT CARD */}
-            <button
-              type="button"
-              onClick={() => handleSelectMetric('Sunlight')}
-              aria-pressed={metricFilter === 'Sunlight'}
-              className={`relative text-left ${sunlightCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
-                metricFilter === 'Sunlight'
-                  ? `ring-4 ${sunlightCondition.ringClass} scale-[1.01]`
-                  : 'opacity-90 hover:opacity-100'
-              }`}
-            >
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 120 100"
-                className="absolute right-0 bottom-0 h-28 w-32 pointer-events-none select-none opacity-25"
-              >
-                {isSunExposed ? (
-                  <g stroke="white" strokeLinecap="round">
-                    <circle
-                      cx="82"
-                      cy="48"
-                      r="18"
-                      fill="white"
-                      fillOpacity="0.25"
-                      strokeWidth="3.5"
-                    />
-                    <line x1="82" y1="16" x2="82" y2="23" strokeWidth="3" />
-                    <line x1="82" y1="73" x2="82" y2="80" strokeWidth="3" />
-                    <line x1="50" y1="48" x2="57" y2="48" strokeWidth="3" />
-                    <line x1="107" y1="48" x2="114" y2="48" strokeWidth="3" />
-                    <line x1="59" y1="25" x2="64" y2="30" strokeWidth="3" />
-                    <line x1="100" y1="66" x2="105" y2="71" strokeWidth="3" />
-                    <line x1="59" y1="71" x2="64" y2="66" strokeWidth="3" />
-                    <line x1="100" y1="30" x2="105" y2="25" strokeWidth="3" />
-                  </g>
-                ) : (
-                  <g fill="none" stroke="white" strokeLinecap="round">
-                    <circle
-                      cx="88"
-                      cy="34"
-                      r="12"
-                      fill="white"
-                      fillOpacity="0.18"
-                      strokeWidth="2.5"
-                    />
-                    <path
-                      d="M42 66 H94 A14 14 0 0 0 92 38 A20 20 0 0 0 54 34 A15 15 0 0 0 42 66 Z"
-                      strokeWidth="3.5"
-                      fill="white"
-                      fillOpacity="0.25"
-                    />
-                  </g>
-                )}
-              </svg>
-
-              <div className="relative z-10 flex items-center justify-between w-full">
-                <div className="flex items-center space-x-2">
-                  <span className="text-xs font-medium uppercase opacity-95">Sunlight</span>
-                  {isMounted && !loadingDb && (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
-                      {sunlightCondition.label}
-                    </span>
-                  )}
-                </div>
-                <Image
-                  src="/assets/sun.svg"
-                  alt=""
-                  width={16}
-                  height={16}
-                  className={`w-4 h-4 shrink-0 ${isSunExposed ? 'opacity-85' : 'opacity-60'}`}
-                />
-              </div>
-              <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(sunlightText)}`}>
-                {sunlightText}
-              </span>
-            </button>
-
-            {/* 4. WATER TANK CARD */}
-            <button
-              type="button"
-              onClick={() => handleSelectMetric('Water Tank')}
-              aria-pressed={metricFilter === 'Water Tank'}
-              className={`relative text-left ${waterCondition.bgClass} text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
-                metricFilter === 'Water Tank'
-                  ? `ring-4 ${waterCondition.ringClass} scale-[1.01]`
-                  : 'opacity-90 hover:opacity-100'
-              }`}
-            >
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 120 100"
-                className="absolute right-2 bottom-1 h-28 w-28 pointer-events-none select-none opacity-25"
-              >
-                <rect
-                  x="52"
-                  y="18"
-                  width="46"
-                  height="66"
-                  rx="8"
-                  fill="none"
-                  stroke="white"
-                  strokeWidth="3.5"
-                />
-                <rect x="66" y="12" width="18" height="6" rx="2" fill="white" />
-                <rect
-                  x="55"
-                  y={tankWaterY}
-                  width="40"
-                  height={tankWaterHeight}
-                  rx="4"
-                  fill="white"
-                  className="transition-all duration-700 ease-out"
-                />
-                <line x1="44" y1="34" x2="50" y2="34" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="44" y1="51" x2="50" y2="51" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="44" y1="68" x2="50" y2="68" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-              </svg>
-
-              <div className="relative z-10 flex items-center justify-between w-full">
-                <div className="flex items-center space-x-2">
-                  <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
-                  {isMounted && !loadingDb && (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
-                      {waterCondition.label}
-                    </span>
-                  )}
-                </div>
-                <Image
-                  src="/assets/water-tank.svg"
-                  alt=""
-                  width={16}
-                  height={16}
-                  className="w-4 h-4 opacity-85 shrink-0"
-                />
-              </div>
-              <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(waterText)}`}>
-                {waterText}
-              </span>
-            </button>
+          <div className="relative z-10 flex items-center justify-between w-full">
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Temperature</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {isDisconnected ? 'No Device' : tempCondition.label}
+                </span>
+              )}
+            </div>
+            <Image
+              src="/assets/temperature.svg"
+              alt=""
+              width={16}
+              height={16}
+              className="w-4 h-4 opacity-85 shrink-0"
+            />
           </div>
+          <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(tempText)}`}>
+            {tempText}
+          </span>
+        </button>
 
-          {/* ENVIRONMENT TRENDS CHART (5-Minute Logged Readings) */}
-          <div className="bg-white border border-gray-100 rounded-2xl p-4 sm:p-6 shadow-sm space-y-5">
-            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-              <div>
-                <div className="flex items-center space-x-2.5">
-                  <h2 className="text-base sm:text-lg font-bold text-gray-900">
-                    Environment trends
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setIsLivePaused((prev) => !prev)}
-                    title={
-                      isLivePaused
-                        ? 'Resume 5-second auto-refresh'
-                        : 'Pause auto-refresh while inspecting'
-                    }
-                    className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
-                      isLivePaused
-                        ? 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
-                        : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+        {/* 2. SOIL MOISTURE CARD */}
+        <button
+          type="button"
+          onClick={() => handleSelectMetric('Soil Moisture')}
+          aria-pressed={metricFilter === 'Soil Moisture'}
+          className={`relative text-left ${
+            isDisconnected ? 'bg-gray-500' : soilCondition.bgClass
+          } text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
+            metricFilter === 'Soil Moisture'
+              ? `ring-4 ${isDisconnected ? 'ring-gray-400/50' : soilCondition.ringClass} scale-[1.01]`
+              : 'opacity-90 hover:opacity-100'
+          }`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 200 100"
+            preserveAspectRatio="none"
+            className="absolute inset-0 w-full h-full pointer-events-none select-none opacity-25"
+          >
+            <path
+              d={`M 0 ${soilWaveY} Q 50 ${soilWaveY - 8}, 100 ${soilWaveY} T 200 ${soilWaveY} L 200 100 L 0 100 Z`}
+              fill="white"
+              className="transition-all duration-700 ease-out"
+            />
+            <circle cx="145" cy="84" r="2.5" fill="white" opacity="0.6" />
+            <circle cx="168" cy="78" r="3" fill="white" opacity="0.5" />
+            <circle cx="182" cy="88" r="2" fill="white" opacity="0.7" />
+          </svg>
+
+          <div className="relative z-10 flex items-center justify-between w-full">
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Soil Moisture</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {isDisconnected ? 'No Device' : soilCondition.label}
+                </span>
+              )}
+            </div>
+            <Image
+              src="/assets/soil-moisture.svg"
+              alt=""
+              width={16}
+              height={16}
+              className="w-4 h-4 opacity-85 shrink-0"
+            />
+          </div>
+          <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(soilText)}`}>
+            {soilText}
+          </span>
+        </button>
+
+        {/* 3. SUNLIGHT CARD */}
+        <button
+          type="button"
+          onClick={() => handleSelectMetric('Sunlight')}
+          aria-pressed={metricFilter === 'Sunlight'}
+          className={`relative text-left ${
+            isDisconnected ? 'bg-gray-500' : sunlightCondition.bgClass
+          } text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
+            metricFilter === 'Sunlight'
+              ? `ring-4 ${isDisconnected ? 'ring-gray-400/50' : sunlightCondition.ringClass} scale-[1.01]`
+              : 'opacity-90 hover:opacity-100'
+          }`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 120 100"
+            className="absolute right-0 bottom-0 h-28 w-32 pointer-events-none select-none opacity-25"
+          >
+            {isSunExposed ? (
+              <g stroke="white" strokeLinecap="round">
+                <circle
+                  cx="82"
+                  cy="48"
+                  r="18"
+                  fill="white"
+                  fillOpacity="0.25"
+                  strokeWidth="3.5"
+                />
+                <line x1="82" y1="16" x2="82" y2="23" strokeWidth="3" />
+                <line x1="82" y1="73" x2="82" y2="80" strokeWidth="3" />
+                <line x1="50" y1="48" x2="57" y2="48" strokeWidth="3" />
+                <line x1="107" y1="48" x2="114" y2="48" strokeWidth="3" />
+                <line x1="59" y1="25" x2="64" y2="30" strokeWidth="3" />
+                <line x1="100" y1="66" x2="105" y2="71" strokeWidth="3" />
+                <line x1="59" y1="71" x2="64" y2="66" strokeWidth="3" />
+                <line x1="100" y1="30" x2="105" y2="25" strokeWidth="3" />
+              </g>
+            ) : (
+              <g fill="none" stroke="white" strokeLinecap="round">
+                <circle
+                  cx="88"
+                  cy="34"
+                  r="12"
+                  fill="white"
+                  fillOpacity="0.18"
+                  strokeWidth="2.5"
+                />
+                <path
+                  d="M42 66 H94 A14 14 0 0 0 92 38 A20 20 0 0 0 54 34 A15 15 0 0 0 42 66 Z"
+                  strokeWidth="3.5"
+                  fill="white"
+                  fillOpacity="0.25"
+                />
+              </g>
+            )}
+          </svg>
+
+          <div className="relative z-10 flex items-center justify-between w-full">
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Sunlight</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {isDisconnected ? 'No Device' : sunlightCondition.label}
+                </span>
+              )}
+            </div>
+            <Image
+              src="/assets/sun.svg"
+              alt=""
+              width={16}
+              height={16}
+              className={`w-4 h-4 shrink-0 ${isSunExposed ? 'opacity-85' : 'opacity-60'}`}
+            />
+          </div>
+          <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(sunlightText)}`}>
+            {sunlightText}
+          </span>
+        </button>
+
+        {/* 4. WATER TANK CARD */}
+        <button
+          type="button"
+          onClick={() => handleSelectMetric('Water Tank')}
+          aria-pressed={metricFilter === 'Water Tank'}
+          className={`relative text-left ${
+            isDisconnected ? 'bg-gray-500' : waterCondition.bgClass
+          } text-white p-5 sm:p-6 rounded-2xl shadow-md flex flex-col justify-between h-32 sm:h-36 overflow-hidden transition-all duration-500 cursor-pointer ${
+            metricFilter === 'Water Tank'
+              ? `ring-4 ${isDisconnected ? 'ring-gray-400/50' : waterCondition.ringClass} scale-[1.01]`
+              : 'opacity-90 hover:opacity-100'
+          }`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 120 100"
+            className="absolute right-2 bottom-1 h-28 w-28 pointer-events-none select-none opacity-25"
+          >
+            <rect
+              x="52"
+              y="18"
+              width="46"
+              height="66"
+              rx="8"
+              fill="none"
+              stroke="white"
+              strokeWidth="3.5"
+            />
+            <rect x="66" y="12" width="18" height="6" rx="2" fill="white" />
+            <rect
+              x="55"
+              y={tankWaterY}
+              width="40"
+              height={tankWaterHeight}
+              rx="4"
+              fill="white"
+              className="transition-all duration-700 ease-out"
+            />
+            <line x1="44" y1="34" x2="50" y2="34" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+            <line x1="44" y1="51" x2="50" y2="51" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+            <line x1="44" y1="68" x2="50" y2="68" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
+          </svg>
+
+          <div className="relative z-10 flex items-center justify-between w-full">
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-medium uppercase opacity-95">Water Tank</span>
+              {isMounted && !loadingDb && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/20 backdrop-blur-xs">
+                  {isDisconnected ? 'No Device' : waterCondition.label}
+                </span>
+              )}
+            </div>
+            <Image
+              src="/assets/water-tank.svg"
+              alt=""
+              width={16}
+              height={16}
+              className="w-4 h-4 opacity-85 shrink-0"
+            />
+          </div>
+          <span className={`relative z-10 font-extrabold tracking-tight ${getTextSizeClass(waterText)}`}>
+            {waterText}
+          </span>
+        </button>
+      </div>
+
+      {/* ENVIRONMENT TRENDS CHART (Grayscale when no ESP32 is connected) */}
+      <div
+        className={`bg-white border border-gray-100 rounded-2xl p-4 sm:p-6 shadow-sm space-y-5 transition-all duration-500 ${
+          isDisconnected ? 'grayscale opacity-80' : ''
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <div className="flex items-center space-x-2.5">
+              <h2 className="text-base sm:text-lg font-bold text-gray-900">
+                Environment trends
+              </h2>
+              {isDisconnected ? (
+                <span className="inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border bg-gray-100 border-gray-200 text-gray-500">
+                  <span className="w-1.5 h-1.5 rounded-full bg-gray-400" />
+                  <span>No Device</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsLivePaused((prev) => !prev)}
+                  title={
+                    isLivePaused
+                      ? 'Resume 5m auto-refresh'
+                      : 'Pause 5m graph auto-refresh while inspecting'
+                  }
+                  className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                    isLivePaused
+                      ? 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isLivePaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
                     }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        isLivePaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
-                      }`}
-                    />
-                    <span>{isLivePaused ? 'Paused' : 'Live'}</span>
-                  </button>
-                </div>
-                <p className="text-xs text-gray-500 mt-0.5">
+                  />
+                  <span>{isLivePaused ? 'Paused' : 'Live'}</span>
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-gray-500 mt-0.5">
+              {isDisconnected ? (
+                <>
+                  Showing 0 readings for{' '}
+                  <span className="font-semibold text-gray-700">{metricFilter}</span> · No ESP32
+                  device connected yet
+                </>
+              ) : (
+                <>
                   Showing {filteredChartData.length} reading
                   {filteredChartData.length === 1 ? '' : 's'} for{' '}
                   <span className="font-semibold text-gray-700">{metricFilter}</span>
                   {activeDeviceId ? ` · Device: ${activeDeviceId}` : ''}
                   {latestReadingLabel ? ` · Latest reading: ${latestReadingLabel}` : ''}
-                </p>
-              </div>
+                </>
+              )}
+            </p>
+          </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div
-                  role="group"
-                  aria-label="Metric filter"
-                  className="inline-flex flex-wrap bg-gray-100/90 p-1 rounded-xl gap-1"
-                >
-                  {METRIC_KEYS.map((key) => {
-                    const isActive = metricFilter === key;
-                    const itemColor = conditionMap[key].hex;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => handleSelectMetric(key)}
-                        className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                          isActive
-                            ? 'bg-white text-gray-900 shadow-sm'
-                            : 'text-gray-600 hover:text-gray-900'
-                        }`}
-                      >
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: itemColor }}
-                        />
-                        <span>{key}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div
-                  role="group"
-                  aria-label="Sample window filter"
-                  className="inline-flex bg-gray-100/90 p-1 rounded-xl gap-1"
-                >
-                  {(
-                    [
-                      { label: 'Last 10', value: '10' },
-                      { label: 'Last 20', value: '20' },
-                      { label: 'All', value: 'ALL' },
-                    ] as { label: string; value: SampleWindow }[]
-                  ).map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      onClick={() => setSampleWindow(option.value)}
-                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                        sampleWindow === option.value
-                          ? 'bg-white text-gray-900 shadow-sm'
-                          : 'text-gray-500 hover:text-gray-900'
-                      }`}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              role="group"
+              aria-label="Metric filter"
+              className="inline-flex flex-wrap bg-gray-100/90 p-1 rounded-xl gap-1"
+            >
+              {METRIC_KEYS.map((key) => {
+                const isActive = metricFilter === key;
+                const itemColor = isDisconnected ? '#9ca3af' : conditionMap[key].hex;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleSelectMetric(key)}
+                    className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      isActive
+                        ? 'bg-white text-gray-900 shadow-sm'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: itemColor }}
+                    />
+                    <span>{key}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            {isMounted && !isSwitchingMetric && chartSummary && (
-              <>
-                {chartSummary.isSunlight ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4">
-                      <div className="bg-amber-50/60 border border-amber-100 rounded-xl px-4 py-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-semibold text-amber-700/80 uppercase tracking-wider">
-                            Sunlight Duration
-                          </span>
-                          <span className="w-2 h-2 rounded-full bg-[#d97706]" />
-                        </div>
-                        <div className="mt-1 flex items-baseline space-x-2">
-                          <span className="text-lg sm:text-xl font-extrabold text-[#d97706]">
-                            {chartSummary.hasDurationData
-                              ? formatDuration(chartSummary.sunlightSeconds)
-                              : `${chartSummary.exposedReadings} reading${
-                                  chartSummary.exposedReadings === 1 ? '' : 's'
-                                }`}
-                          </span>
-                          <span className="text-xs font-medium text-gray-500">
-                            ({chartSummary.exposedReadings} exposed check-in
-                            {chartSummary.exposedReadings === 1 ? '' : 's'})
-                          </span>
-                        </div>
-                      </div>
+            <div
+              role="group"
+              aria-label="Sample window filter"
+              className="inline-flex bg-gray-100/90 p-1 rounded-xl gap-1"
+            >
+              {(
+                [
+                  { label: 'Last 10', value: '10' },
+                  { label: 'Last 20', value: '20' },
+                  { label: 'All', value: 'ALL' },
+                ] as { label: string; value: SampleWindow }[]
+              ).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => setSampleWindow(option.value)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    sampleWindow === option.value
+                      ? 'bg-white text-gray-900 shadow-sm'
+                      : 'text-gray-500 hover:text-gray-900'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
 
-                      <div className="bg-slate-50/80 border border-slate-200/80 rounded-xl px-4 py-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
-                            Shaded Duration
-                          </span>
-                          <span className="w-2 h-2 rounded-full bg-[#475569]" />
-                        </div>
-                        <div className="mt-1 flex items-baseline space-x-2">
-                          <span className="text-lg sm:text-xl font-extrabold text-[#475569]">
-                            {chartSummary.hasDurationData
-                              ? formatDuration(chartSummary.shadedSeconds)
-                              : `${chartSummary.shadedReadings} reading${
-                                  chartSummary.shadedReadings === 1 ? '' : 's'
-                                }`}
-                          </span>
-                          <span className="text-xs font-medium text-gray-500">
-                            ({chartSummary.shadedReadings} shaded check-in
-                            {chartSummary.shadedReadings === 1 ? '' : 's'})
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="bg-gray-50/90 border border-gray-100 rounded-xl px-4 py-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
-                            Sunlight Exposure
-                          </span>
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                              chartSummary.latestIsExposed
-                                ? 'bg-amber-100 text-amber-700'
-                                : 'bg-slate-200 text-slate-700'
-                            }`}
-                          >
-                            Latest: {chartSummary.latestIsExposed ? 'Exposed' : 'Shaded'}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-baseline space-x-2">
-                          <span className="text-lg sm:text-xl font-extrabold text-gray-900">
-                            {chartSummary.exposureEpisodes}{' '}
-                            {chartSummary.exposureEpisodes === 1 ? 'session' : 'sessions'}
-                          </span>
-                          <span className="text-xs font-semibold text-[#d97706]">
-                            ({chartSummary.exposureFrequencyPct}% of{' '}
-                            {chartSummary.hasDurationData ? 'time' : 'readings'})
-                          </span>
-                        </div>
-                      </div>
+        {/* SUMMARY BAR (Displays placeholder '--' boxes when no device is connected) */}
+        {isMounted && !isSwitchingMetric && (isDisconnected || chartSummary) && (
+          <>
+            {isDisconnected ? (
+              metricFilter === 'Sunlight' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4">
+                  <div className="bg-gray-50 border border-gray-200/80 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                        Sunlight Duration
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-gray-400" />
                     </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
-                      <div className="flex items-center space-x-4">
-                        <span className="inline-flex items-center space-x-1.5 font-medium">
-                          <span className="w-3 h-2.5 rounded-xs bg-[#d97706]/25 border border-[#d97706]" />
-                          <span>Sunlight exposure interval</span>
-                        </span>
-                        <span className="inline-flex items-center space-x-1.5 font-medium">
-                          <span className="w-3 h-2.5 rounded-xs bg-[#475569]/25 border border-[#475569]" />
-                          <span>Shaded interval</span>
-                        </span>
-                      </div>
-                      <span>Hover any point to inspect exact interval duration</span>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-gray-500">--</span>
+                      <span className="text-xs font-medium text-gray-400">(0 exposed sessions)</span>
                     </div>
                   </div>
-                ) : (
-                  <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
-                    <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                      <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                        Window Low
+
+                  <div className="bg-gray-50 border border-gray-200/80 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                        Shaded Duration
                       </span>
-                      <span className="text-sm sm:text-base font-bold text-gray-800">
-                        {chartSummary.min}
-                        {graphUnit}
-                      </span>
+                      <span className="w-2 h-2 rounded-full bg-gray-400" />
                     </div>
-                    <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                      <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                        Window Avg
-                      </span>
-                      <span className="text-sm sm:text-base font-bold" style={{ color: graphColor }}>
-                        {chartSummary.avg}
-                        {graphUnit}
-                      </span>
-                    </div>
-                    <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
-                      <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                        Window Peak
-                      </span>
-                      <span className="text-sm sm:text-base font-bold text-gray-800">
-                        {chartSummary.max}
-                        {graphUnit}
-                      </span>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-gray-500">--</span>
+                      <span className="text-xs font-medium text-gray-400">(0 shaded logs)</span>
                     </div>
                   </div>
-                )}
-              </>
-            )}
 
-            <div className="w-full h-64 sm:h-80 bg-gray-50/50 border border-gray-100 rounded-xl p-3 sm:p-4 flex items-center justify-center">
-              {!isMounted || isSwitchingMetric ? (
-                <span className="text-gray-400 text-sm font-medium">
-                  Loading {metricFilter.toLowerCase()} trends...
-                </span>
-              ) : filteredChartData.length === 0 ? (
-                <span className="text-gray-400 text-sm font-medium">
-                  No {metricFilter.toLowerCase()} readings logged yet for {activeDeviceId}.
-                </span>
+                  <div className="bg-gray-50 border border-gray-200/80 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                        Sunlight Exposure
+                      </span>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">
+                        Offline
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-gray-500">--</span>
+                      <span className="text-xs font-semibold text-gray-400">(0% of readings)</span>
+                    </div>
+                  </div>
+                </div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  {metricFilter === 'Sunlight' ? (
-                    <ComposedChart
-                      data={filteredChartData}
-                      margin={{ top: 12, right: 16, left: 4, bottom: 0 }}
-                    >
-                      <defs>
-                        <linearGradient id="sunlightStateGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#d97706" stopOpacity={0.28} />
-                          <stop offset="95%" stopColor="#d97706" stopOpacity={0.04} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
+                  <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
+                    <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                      Window Low
+                    </span>
+                    <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
+                  </div>
+                  <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
+                    <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                      Window Avg
+                    </span>
+                    <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
+                  </div>
+                  <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
+                    <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                      Window Peak
+                    </span>
+                    <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
+                  </div>
+                </div>
+              )
+            ) : chartSummary?.isSunlight ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-4">
+                  <div className="bg-amber-50/60 border border-amber-100 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-amber-700/80 uppercase tracking-wider">
+                        Saved Sunlight Duration
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-[#d97706]" />
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-[#d97706]">
+                        {formatDuration(chartSummary.sunlightSeconds)}
+                      </span>
+                      <span className="text-xs font-medium text-gray-500">
+                        ({chartSummary.exposedReadings} completed session
+                        {chartSummary.exposedReadings === 1 ? '' : 's'})
+                      </span>
+                    </div>
+                  </div>
 
-                      {filteredChartData.map((point: any, idx: number) => {
+                  <div className="bg-slate-50/80 border border-slate-200/80 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
+                        Shaded Duration
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-[#475569]" />
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-[#475569]">
+                        {chartSummary.shadedSeconds > 0
+                          ? formatDuration(chartSummary.shadedSeconds)
+                          : `${chartSummary.shadedReadings} log${
+                              chartSummary.shadedReadings === 1 ? '' : 's'
+                            }`}
+                      </span>
+                      <span className="text-xs font-medium text-gray-500">
+                        ({chartSummary.shadedReadings} shaded log
+                        {chartSummary.shadedReadings === 1 ? '' : 's'})
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="bg-gray-50/90 border border-gray-100 rounded-xl px-4 py-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                        Sunlight Exposure
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          chartSummary.latestIsExposed
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        Live: {chartSummary.latestIsExposed ? 'Exposed' : 'Shaded'}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-baseline space-x-2">
+                      <span className="text-lg sm:text-xl font-extrabold text-gray-900">
+                        {chartSummary.exposureEpisodes}{' '}
+                        {chartSummary.exposureEpisodes === 1 ? 'session' : 'sessions'}
+                      </span>
+                      <span className="text-xs font-semibold text-[#d97706]">
+                        ({chartSummary.exposureFrequencyPct}% of{' '}
+                        {chartSummary.hasDurationData ? 'time' : 'readings'})
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
+                  <div className="flex items-center space-x-4">
+                    <span className="inline-flex items-center space-x-1.5 font-medium">
+                      <span className="w-3 h-2.5 rounded-xs bg-[#d97706]/25 border border-[#d97706]" />
+                      <span>Completed exposure duration (seconds saved on return to shade)</span>
+                    </span>
+                    <span className="inline-flex items-center space-x-1.5 font-medium">
+                      <span className="w-3 h-2.5 rounded-xs bg-[#475569]/25 border border-[#475569]" />
+                      <span>Shaded (0s)</span>
+                    </span>
+                  </div>
+                  <span>Hover any point to inspect saved exposure seconds</span>
+                </div>
+              </div>
+            ) : chartSummary ? (
+              <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
+                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
+                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                    Window Low
+                  </span>
+                  <span className="text-sm sm:text-base font-bold text-gray-800">
+                    {chartSummary.min}
+                    {graphUnit}
+                  </span>
+                </div>
+                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
+                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                    Window Avg
+                  </span>
+                  <span className="text-sm sm:text-base font-bold" style={{ color: graphColor }}>
+                    {chartSummary.avg}
+                    {graphUnit}
+                  </span>
+                </div>
+                <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
+                  <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
+                    Window Peak
+                  </span>
+                  <span className="text-sm sm:text-base font-bold text-gray-800">
+                    {chartSummary.max}
+                    {graphUnit}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+
+        <div className="relative w-full h-64 sm:h-80 bg-gray-50/50 border border-gray-100 rounded-xl p-3 sm:p-4 flex items-center justify-center">
+          {!isMounted || isSwitchingMetric ? (
+            <span className="text-gray-400 text-sm font-medium">
+              Loading {metricFilter.toLowerCase()} trends...
+            </span>
+          ) : displayedChartData.length === 0 ? (
+            <span className="text-gray-400 text-sm font-medium">
+              No {metricFilter.toLowerCase()} readings logged yet for {activeDeviceId}.
+            </span>
+          ) : (
+            <>
+              {isDisconnected && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+                  <span className="px-3.5 py-1.5 rounded-full bg-white/95 border border-gray-200 text-xs font-semibold text-gray-500 shadow-xs">
+                    No ESP32 device connected yet
+                  </span>
+                </div>
+              )}
+
+              <ResponsiveContainer width="100%" height="100%">
+                {metricFilter === 'Sunlight' ? (
+                  <ComposedChart
+                    data={displayedChartData}
+                    margin={{ top: 12, right: 16, left: 4, bottom: 0 }}
+                  >
+                    <defs>
+                      <linearGradient id="sunlightStateGradient" x1="0" y1="0" x2="0" y2="1">
+                        <stop
+                          offset="5%"
+                          stopColor={isDisconnected ? '#9ca3af' : '#d97706'}
+                          stopOpacity={0.28}
+                        />
+                        <stop
+                          offset="95%"
+                          stopColor={isDisconnected ? '#9ca3af' : '#d97706'}
+                          stopOpacity={0.04}
+                        />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+
+                    {!isDisconnected &&
+                      displayedChartData.map((point: any, idx: number) => {
                         if (!point.nextTime || point.time === point.nextTime) return null;
-                        const isExposed = point.value === 1;
+                        const isExposed = Number(point.value) > 0;
                         return (
                           <ReferenceArea
                             key={`interval-band-${idx}`}
@@ -2910,115 +3337,125 @@ export default function DashboardPage() {
                         );
                       })}
 
-                      <ReferenceLine y={1} stroke="#fde68a" strokeDasharray="4 4" />
-                      <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="4 4" />
-                      <XAxis
-                        dataKey="time"
-                        stroke="#9ca3af"
-                        fontSize={11}
-                        tickLine={false}
-                        axisLine={false}
-                        minTickGap={28}
-                      />
-                      <YAxis
-                        domain={graphDomain}
-                        ticks={graphTicks}
-                        padding={{ top: 22, bottom: 22 }}
-                        stroke="#6b7280"
-                        fontSize={11}
-                        fontWeight={600}
-                        tickLine={false}
-                        axisLine={false}
-                        tickFormatter={tickFormatter}
-                        width={56}
-                      />
-                      <Tooltip content={renderCustomTooltip} />
-                      <Area
-                        type="stepAfter"
-                        dataKey="value"
-                        stroke="#d97706"
-                        strokeWidth={2.5}
-                        fillOpacity={1}
-                        fill="url(#sunlightStateGradient)"
-                        dot={(props: any) => {
-                          const { cx, cy, payload, index } = props;
-                          if (cx == null || cy == null) return <g key={`sunlight-empty-${index}`} />;
-                          const isExposed = payload?.value === 1;
-                          return (
-                            <circle
-                              key={`sunlight-dot-${index}`}
-                              cx={cx}
-                              cy={cy}
-                              r={isExposed ? 5 : 4}
-                              fill={isExposed ? '#d97706' : '#475569'}
-                              stroke="#ffffff"
-                              strokeWidth={1.75}
-                            />
-                          );
-                        }}
-                        activeDot={{
-                          r: 6,
-                          fill: '#d97706',
-                          stroke: '#ffffff',
-                          strokeWidth: 2,
-                        }}
-                        isAnimationActive={false}
-                      />
-                    </ComposedChart>
-                  ) : (
-                    <AreaChart
-                      data={filteredChartData}
-                      margin={{ top: 12, right: 16, left: 0, bottom: 0 }}
-                    >
-                      <defs>
-                        <linearGradient id="colorGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor={graphColor} stopOpacity={0.28} />
-                          <stop offset="95%" stopColor={graphColor} stopOpacity={0.02} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
-                      <XAxis
-                        dataKey="time"
-                        stroke="#9ca3af"
-                        fontSize={11}
-                        tickLine={false}
-                        axisLine={false}
-                        minTickGap={28}
-                      />
-                      <YAxis
-                        domain={graphDomain}
-                        ticks={graphTicks}
-                        stroke="#9ca3af"
-                        fontSize={11}
-                        tickLine={false}
-                        axisLine={false}
-                        tickFormatter={tickFormatter}
-                        width={46}
-                      />
-                      <Tooltip content={renderCustomTooltip} />
-                      <Area
-                        type="monotone"
-                        dataKey="value"
-                        stroke={graphColor}
-                        strokeWidth={2.5}
-                        fillOpacity={1}
-                        fill="url(#colorGradient)"
-                        dot={
-                          filteredChartData.length <= 15
-                            ? { r: 3, fill: graphColor, strokeWidth: 0 }
-                            : false
-                        }
-                        activeDot={{ r: 5, fill: graphColor, stroke: '#ffffff', strokeWidth: 2 }}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  )}
-                </ResponsiveContainer>
-              )}
-            </div>
-          </div>
-        </>
-      )}
+                    <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="4 4" />
+                    <XAxis
+                      dataKey="time"
+                      stroke="#9ca3af"
+                      fontSize={11}
+                      tickLine={false}
+                      axisLine={false}
+                      minTickGap={28}
+                    />
+                    <YAxis
+                      domain={graphDomain}
+                      padding={{ top: 22, bottom: 22 }}
+                      stroke="#6b7280"
+                      fontSize={11}
+                      fontWeight={600}
+                      tickLine={false}
+                      axisLine={false}
+                      tickFormatter={tickFormatter}
+                      width={56}
+                    />
+                    {!isDisconnected && <Tooltip content={renderCustomTooltip} />}
+                    <Area
+                      type="monotone"
+                      dataKey="value"
+                      stroke={isDisconnected ? '#9ca3af' : '#d97706'}
+                      strokeWidth={2.5}
+                      fillOpacity={1}
+                      fill="url(#sunlightStateGradient)"
+                      dot={
+                        isDisconnected
+                          ? false
+                          : (props: any) => {
+                              const { cx, cy, payload, index } = props;
+                              if (cx == null || cy == null)
+                                return <g key={`sunlight-empty-${index}`} />;
+                              const isExposed = Number(payload?.value) > 0;
+                              return (
+                                <circle
+                                  key={`sunlight-dot-${index}`}
+                                  cx={cx}
+                                  cy={cy}
+                                  r={isExposed ? 5 : 4}
+                                  fill={isExposed ? '#d97706' : '#475569'}
+                                  stroke="#ffffff"
+                                  strokeWidth={1.75}
+                                />
+                              );
+                            }
+                      }
+                      activeDot={
+                        isDisconnected
+                          ? false
+                          : {
+                              r: 6,
+                              fill: '#d97706',
+                              stroke: '#ffffff',
+                              strokeWidth: 2,
+                            }
+                      }
+                      isAnimationActive={false}
+                    />
+                  </ComposedChart>
+                ) : (
+                  <AreaChart
+                    data={displayedChartData}
+                    margin={{ top: 12, right: 16, left: 0, bottom: 0 }}
+                  >
+                    <defs>
+                      <linearGradient id="colorGradient" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor={graphColor} stopOpacity={0.28} />
+                        <stop offset="95%" stopColor={graphColor} stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                    <XAxis
+                      dataKey="time"
+                      stroke="#9ca3af"
+                      fontSize={11}
+                      tickLine={false}
+                      axisLine={false}
+                      minTickGap={28}
+                    />
+                    <YAxis
+                      domain={isDisconnected && metricFilter === 'Temperature' ? [0, 40] : graphDomain}
+                      ticks={graphTicks}
+                      stroke="#9ca3af"
+                      fontSize={11}
+                      tickLine={false}
+                      axisLine={false}
+                      tickFormatter={tickFormatter}
+                      width={46}
+                    />
+                    {!isDisconnected && <Tooltip content={renderCustomTooltip} />}
+                    <Area
+                      type="monotone"
+                      dataKey="value"
+                      stroke={graphColor}
+                      strokeWidth={2.5}
+                      fillOpacity={1}
+                      fill="url(#colorGradient)"
+                      dot={
+                        !isDisconnected && displayedChartData.length <= 15
+                          ? { r: 3, fill: graphColor, strokeWidth: 0 }
+                          : false
+                      }
+                      activeDot={
+                        isDisconnected
+                          ? false
+                          : { r: 5, fill: graphColor, stroke: '#ffffff', strokeWidth: 2 }
+                      }
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                )}
+              </ResponsiveContainer>
+            </>
+          )}
+        </div>
+      </div>
     </main>
   );
 }
