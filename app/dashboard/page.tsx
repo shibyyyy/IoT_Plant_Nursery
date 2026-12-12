@@ -3344,7 +3344,7 @@ export default function DashboardPage() {
                       fontSize={11}
                       tickLine={false}
                       axisLine={false}
-                      minTickGap={28}
+                      minTickGap={35}
                     />
                     <YAxis
                       domain={graphDomain}

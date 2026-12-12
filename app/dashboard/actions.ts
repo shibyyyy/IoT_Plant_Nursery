@@ -1,4 +1,3 @@
-// app/dashboard/actions.ts
 'use server';
 
 import { createClient } from '@supabase/supabase-js';
@@ -610,6 +609,12 @@ export async function fetchDashboardDataAction(metricFilter: string) {
 
         chartHistory = chronological.map((item) => {
           const dateObj = new Date(item.created_at);
+          const dateLabel = isNaN(dateObj.getTime())
+            ? ''
+            : dateObj.toLocaleDateString([], {
+                month: 'short',
+                day: 'numeric',
+              });
           const timeLabel = isNaN(dateObj.getTime())
             ? ''
             : dateObj.toLocaleTimeString([], {
@@ -618,10 +623,14 @@ export async function fetchDashboardDataAction(metricFilter: string) {
                 ...(hasSubMinuteReadings ? { second: '2-digit' } : {}),
               });
 
+          // Combined date + time label for complete visibility in the chart
+          const dateTimeLabel = dateLabel ? `${dateLabel}, ${timeLabel}` : timeLabel;
+
           const accumulatedSunSec = Number(item.sunlight ?? 0);
           return {
             created_at: item.created_at ?? null,
-            time: timeLabel,
+            date: dateLabel,
+            time: dateTimeLabel,
             value: item[targetDataKey] ?? 0,
             voltage: item.voltage ?? 0,
             sunlight: accumulatedSunSec,

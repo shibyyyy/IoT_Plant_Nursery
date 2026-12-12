@@ -65,9 +65,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [connectedDeviceId, setConnectedDeviceId] = useState<string | null>(null);
   const [liveBattery, setLiveBattery] = useState<{
     percent: number;
+    isCharging: boolean;
     hasReading: boolean;
   }>({
     percent: 0,
+    isCharging: false,
     hasReading: false,
   });
 
@@ -85,7 +87,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     connectedDeviceIdRef.current = connectedDeviceId;
     if (!connectedDeviceId) {
-      setLiveBattery({ percent: 0, hasReading: false });
+      setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
     }
   }, [connectedDeviceId]);
 
@@ -101,8 +103,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         if (!currentId || incomingId === currentId) {
           const pct = Math.min(Math.max(Math.round(Number(payload.battery ?? 0)), 0), 100);
+          const isCharging =
+            typeof payload.isCharging === 'boolean'
+              ? payload.isCharging
+              : typeof payload.charging === 'boolean'
+              ? payload.charging
+              : false;
+
           setLiveBattery({
             percent: Number.isFinite(pct) ? pct : 0,
+            isCharging,
             hasReading: true,
           });
         }
@@ -140,7 +150,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       const nextId = customEvent.detail?.deviceId?.trim() || null;
       setConnectedDeviceId(nextId);
       if (!nextId) {
-        setLiveBattery({ percent: 0, hasReading: false });
+        setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
       }
     };
 
@@ -163,7 +173,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
       setConnectedDeviceId(null);
-      setLiveBattery({ percent: 0, hasReading: false });
+      setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
     };
 
     const triggerExpiredSession = () => {
@@ -381,9 +391,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const navItems = isAdmin ? [...baseNavItems, ...adminNavItems] : baseNavItems;
 
   const clampedBattery = Math.min(Math.max(liveBattery.percent, 0), 100);
+  const isBatteryCharging = Boolean(connectedDeviceId && liveBattery.hasReading && liveBattery.isCharging);
   const batteryBarWidth = Number(((clampedBattery / 100) * 20).toFixed(2));
   const batteryFillColor = !liveBattery.hasReading
     ? '#9ca3af'
+    : isBatteryCharging
+    ? '#16a34a'
     : clampedBattery <= 20
     ? '#dc2626'
     : clampedBattery <= 50
@@ -596,7 +609,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 isLoggingOutRef.current = true;
                 clearClientConnectedDeviceCookie();
                 setConnectedDeviceId(null);
-                setLiveBattery({ percent: 0, hasReading: false });
+                setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
                 disconnectEsp32DeviceAction().catch(() => {});
               }}
             >
@@ -650,17 +663,23 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div className="flex items-center space-x-2 sm:space-x-3">
-              {/* Real-Time Battery Percentage Indicator (Grayscale when no device is connected) */}
+              {/* Real-Time Battery Percentage & Charging Indicator */}
               <div
                 title={
                   !connectedDeviceId
                     ? 'No ESP32 device connected'
                     : liveBattery.hasReading
-                    ? `Battery: ${clampedBattery}%`
+                    ? isBatteryCharging
+                      ? `Battery: ${clampedBattery}% (Charging)`
+                      : `Battery: ${clampedBattery}%`
                     : 'Waiting for live battery reading...'
                 }
-                className={`inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gray-100 border border-gray-200/60 shadow-inner shrink-0 transition-all ${
-                  !connectedDeviceId ? 'grayscale opacity-60' : ''
+                className={`inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl border shadow-inner shrink-0 transition-all ${
+                  !connectedDeviceId
+                    ? 'bg-gray-100 border-gray-200/60 grayscale opacity-60'
+                    : isBatteryCharging
+                    ? 'bg-emerald-50/90 border-emerald-300/80'
+                    : 'bg-gray-100 border-gray-200/60'
                 }`}
               >
                 <svg
@@ -675,10 +694,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     height="12"
                     rx="3"
                     fill="none"
-                    stroke="#374151"
+                    stroke={isBatteryCharging ? '#15803d' : '#374151'}
                     strokeWidth="1.8"
                   />
-                  <rect x="26.5" y="5.5" width="2.5" height="5" rx="1" fill="#374151" />
+                  <rect
+                    x="26.5"
+                    y="5.5"
+                    width="2.5"
+                    height="5"
+                    rx="1"
+                    fill={isBatteryCharging ? '#15803d' : '#374151'}
+                  />
                   <rect
                     x="3"
                     y="4"
@@ -686,8 +712,19 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     height="8"
                     rx="1.5"
                     fill={connectedDeviceId ? batteryFillColor : '#9ca3af'}
-                    className="transition-all duration-500 ease-out"
+                    className={`transition-all duration-500 ease-out ${
+                      isBatteryCharging ? 'animate-pulse' : ''
+                    }`}
                   />
+                  {isBatteryCharging && (
+                    <polygon
+                      points="14.2,2.8 9.8,8.5 13.0,8.5 11.8,13.2 16.2,7.5 13.0,7.5"
+                      fill="#facc15"
+                      stroke="#1f2937"
+                      strokeWidth="0.9"
+                      strokeLinejoin="round"
+                    />
+                  )}
                 </svg>
                 <span
                   className="text-xs font-extrabold tabular-nums"

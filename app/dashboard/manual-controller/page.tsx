@@ -18,7 +18,7 @@ import {
   logCareActivityAction,
   handleModeToggleAction,
   getGlobalManualStateAction,
-  fetchLiveSensorReadingAction,
+  getManualControllerDeviceAction,
   LiveSensorReading,
 } from './actions';
 
@@ -29,6 +29,7 @@ type StatusLevel = 'Safe' | 'Warning' | 'Danger';
 const DEFAULT_PARAMETER: ParameterKey = 'Temperature';
 const DEFAULT_TIMELINE: TimelineKey = '15m';
 const MAX_LIVE_BUFFER_POINTS = 240;
+const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
 
 const TIMELINE_WINDOW_MS: Record<TimelineKey, number> = {
   '15m': 15 * 60 * 1000,
@@ -116,17 +117,27 @@ const STATUS_COLORS: Record<StatusLevel, string> = {
   Danger: '#ef4444',
 };
 
-function parseRealtimeSensorRow(raw: any): LiveSensorReading | null {
+function parseWebSocketSensorPayload(
+  raw: any,
+  expectedDeviceId?: string | null
+): LiveSensorReading | null {
   if (!raw || typeof raw !== 'object') return null;
 
   const payload =
-    raw.new && typeof raw.new === 'object'
-      ? raw.new
-      : raw.payload && typeof raw.payload === 'object'
+    raw.payload && typeof raw.payload === 'object'
       ? raw.payload
       : raw.data && typeof raw.data === 'object'
       ? raw.data
       : raw;
+
+  if (
+    expectedDeviceId &&
+    expectedDeviceId !== 'ESP32-WIFIMANAGER-AP' &&
+    payload.deviceId &&
+    String(payload.deviceId).trim() !== expectedDeviceId
+  ) {
+    return null;
+  }
 
   const rawTemp = payload.temperature ?? payload.temp ?? payload.t;
   const rawSoil =
@@ -159,20 +170,17 @@ function parseRealtimeSensorRow(raw: any): LiveSensorReading | null {
     return null;
   }
 
-  const isoTime =
-    typeof payload.created_at === 'string' && !Number.isNaN(new Date(payload.created_at).getTime())
-      ? payload.created_at
-      : new Date().toISOString();
-  const timestamp = new Date(isoTime).getTime();
+  const now = Date.now();
+  const isoTime = new Date(now).toISOString();
 
   return {
     temperature,
     soil,
     sunlight,
     water_lvl,
-    timestamp,
+    timestamp: now,
     isoTime,
-    source: 'esp32-stream',
+    source: 'esp32-websocket',
   };
 }
 
@@ -195,16 +203,20 @@ export default function ManualControllerPage() {
   const [selectedParameter, setSelectedParameter] = useState<ParameterKey>(DEFAULT_PARAMETER);
   const [selectedTimeline, setSelectedTimeline] = useState<TimelineKey>(DEFAULT_TIMELINE);
   const [liveBuffer, setLiveBuffer] = useState<LiveSensorReading[]>([]);
-  const [isFetching, setIsFetching] = useState(true);
   const [isLivePaused, setIsLivePaused] = useState(false);
+  const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>(
+    'connecting'
+  );
 
   const isLivePausedRef = useRef(isLivePaused);
   useEffect(() => {
     isLivePausedRef.current = isLivePaused;
   }, [isLivePaused]);
 
-  // Tracks the latest live reading timestamp so only new incoming packets are fetched
-  const lastPacketIsoRef = useRef<string>(new Date(Date.now() - 15_000).toISOString());
+  const activeDeviceIdRef = useRef<string | null>(activeDeviceId);
+  useEffect(() => {
+    activeDeviceIdRef.current = activeDeviceId;
+  }, [activeDeviceId]);
 
   const isDisconnected = !isCheckingDevice && !hasConnectedDevice;
   const isFiltered =
@@ -215,32 +227,25 @@ export default function ManualControllerPage() {
     setShadeState(false);
   }, []);
 
-  const appendLiveReadings = useCallback(
-    (incoming: LiveSensorReading[], deviceIdOverride?: string | null) => {
-      if (isLivePausedRef.current || incoming.length === 0) return;
+  const appendWebSocketReading = useCallback(
+    (incoming: LiveSensorReading, deviceIdOverride?: string | null) => {
+      if (isLivePausedRef.current) return;
 
       setLiveBuffer((prev) => {
-        const seenTimes = new Set(prev.map((item) => item.isoTime || String(item.timestamp)));
-        const fresh = incoming.filter((item) => {
-          const key = item.isoTime || String(item.timestamp);
-          if (seenTimes.has(key)) return false;
-          seenTimes.add(key);
-          return true;
-        });
-
-        if (fresh.length === 0) return prev;
-
-        const newest = fresh[fresh.length - 1];
-        if (newest?.isoTime) {
-          lastPacketIsoRef.current = newest.isoTime;
-        }
+        const lastTs = prev.length > 0 ? prev[prev.length - 1].timestamp : 0;
+        const normalizedTs = incoming.timestamp <= lastTs ? lastTs + 1 : incoming.timestamp;
+        const sample: LiveSensorReading = {
+          ...incoming,
+          timestamp: normalizedTs,
+          isoTime: new Date(normalizedTs).toISOString(),
+        };
 
         const cutoff = Date.now() - TIMELINE_WINDOW_MS['24h'];
-        const updated = [...prev.filter((item) => item.timestamp >= cutoff), ...fresh].slice(
+        const updated = [...prev.filter((item) => item.timestamp >= cutoff), sample].slice(
           -MAX_LIVE_BUFFER_POINTS
         );
 
-        const keyDevice = deviceIdOverride || activeDeviceId;
+        const keyDevice = deviceIdOverride || activeDeviceIdRef.current;
         if (keyDevice && typeof window !== 'undefined') {
           try {
             sessionStorage.setItem(`sproutly:live-buffer:${keyDevice}`, JSON.stringify(updated));
@@ -251,21 +256,19 @@ export default function ManualControllerPage() {
         return updated;
       });
     },
-    [activeDeviceId]
+    []
   );
 
-  // Restore current tab's live session points when switching tabs/routes
+  // Restore current tab's WebSocket session buffer when navigating back to this view
   useEffect(() => {
     if (!activeDeviceId || typeof window === 'undefined') {
       setLiveBuffer([]);
-      lastPacketIsoRef.current = new Date(Date.now() - 15_000).toISOString();
       return;
     }
     try {
       const raw = sessionStorage.getItem(`sproutly:live-buffer:${activeDeviceId}`);
       if (!raw) {
         setLiveBuffer([]);
-        lastPacketIsoRef.current = new Date(Date.now() - 15_000).toISOString();
         return;
       }
       const parsed = JSON.parse(raw);
@@ -275,15 +278,29 @@ export default function ManualControllerPage() {
           .filter((item) => item && typeof item.timestamp === 'number' && item.timestamp >= cutoff)
           .slice(-MAX_LIVE_BUFFER_POINTS);
         setLiveBuffer(valid);
-        const latest = valid[valid.length - 1];
-        if (latest?.isoTime) {
-          lastPacketIsoRef.current = latest.isoTime;
-        }
       }
     } catch {
       setLiveBuffer([]);
     }
   }, [activeDeviceId]);
+
+  const syncConnectedDevice = useCallback(async () => {
+    try {
+      const res = await getManualControllerDeviceAction();
+      const connected = Boolean(res.hasConnectedDevice && res.activeDeviceId);
+      setHasConnectedDevice(connected);
+      setActiveDeviceId(res.activeDeviceId ?? null);
+
+      if (!connected) {
+        setLiveBuffer([]);
+        resetEquipmentUi();
+      }
+    } catch (err) {
+      console.error('Device link check error:', err);
+    } finally {
+      setIsCheckingDevice(false);
+    }
+  }, [resetEquipmentUi]);
 
   const syncGlobalManualState = useCallback(async () => {
     const res = await getGlobalManualStateAction();
@@ -313,14 +330,71 @@ export default function ManualControllerPage() {
 
   useEffect(() => {
     setIsMounted(true);
+    syncConnectedDevice();
     syncGlobalManualState();
+
+    const handleDeviceSync = () => {
+      syncConnectedDevice();
+    };
+
+    window.addEventListener('sproutly:device-changed', handleDeviceSync);
+    window.addEventListener('focus', handleDeviceSync);
 
     const intervalId = setInterval(() => {
       syncGlobalManualState();
     }, 3000);
 
-    return () => clearInterval(intervalId);
-  }, [syncGlobalManualState]);
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('sproutly:device-changed', handleDeviceSync);
+      window.removeEventListener('focus', handleDeviceSync);
+    };
+  }, [syncConnectedDevice, syncGlobalManualState]);
+
+  // Subscribe directly to Supabase Realtime WebSocket (`esp32-discovery` -> `sensor-live`)
+  useEffect(() => {
+    if (!hasConnectedDevice || !activeDeviceId) {
+      setWsStatus('disconnected');
+      return;
+    }
+
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseAnonKey =
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+    if (!supabaseUrl || !supabaseAnonKey) {
+      setWsStatus('disconnected');
+      return;
+    }
+
+    setWsStatus('connecting');
+
+    const realtimeClient = createClient(supabaseUrl, supabaseAnonKey);
+    const channel = realtimeClient
+      .channel(REALTIME_DISCOVERY_CHANNEL, {
+        config: {
+          broadcast: { ack: false, self: false },
+        },
+      })
+      .on('broadcast', { event: 'sensor-live' }, (msg) => {
+        const parsed = parseWebSocketSensorPayload(msg, activeDeviceIdRef.current);
+        if (parsed) {
+          appendWebSocketReading(parsed, activeDeviceIdRef.current);
+        }
+      })
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setWsStatus('connected');
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setWsStatus('disconnected');
+        }
+      });
+
+    return () => {
+      realtimeClient.removeChannel(channel);
+    };
+  }, [hasConnectedDevice, activeDeviceId, appendWebSocketReading]);
 
   const handleTogglePump = async () => {
     if (!isManualControl || isLockedByOther || !hasConnectedDevice) return;
@@ -407,116 +481,6 @@ export default function ManualControllerPage() {
     setIsLivePaused(false);
   };
 
-  // Poll strictly for newly arrived live packets since `lastPacketIsoRef`
-  const pollLiveSensor = useCallback(async () => {
-    try {
-      const res = await fetchLiveSensorReadingAction(lastPacketIsoRef.current);
-      const connected = Boolean(res.hasConnectedDevice && res.activeDeviceId);
-      setHasConnectedDevice(connected);
-      setActiveDeviceId(res.activeDeviceId ?? null);
-
-      if (!connected || !res.activeDeviceId) {
-        setLiveBuffer([]);
-        resetEquipmentUi();
-        return;
-      }
-
-      if (Array.isArray(res.readings) && res.readings.length > 0) {
-        appendLiveReadings(res.readings, res.activeDeviceId);
-      }
-    } catch (err) {
-      console.error('Live sensor poll error:', err);
-    } finally {
-      setIsFetching(false);
-      setIsCheckingDevice(false);
-    }
-  }, [appendLiveReadings, resetEquipmentUi]);
-
-  // Subscribe to instant Supabase Realtime sensor packets for the connected ESP32
-  useEffect(() => {
-    if (!hasConnectedDevice || !activeDeviceId) return;
-
-    const handleWindowSensorEvent = (event: Event) => {
-      const customEvent = event as CustomEvent;
-      const parsed = parseRealtimeSensorRow(customEvent?.detail);
-      if (parsed) {
-        appendLiveReadings([parsed], activeDeviceId);
-      }
-    };
-
-    window.addEventListener('sproutly:live-sensor', handleWindowSensorEvent);
-
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const supabaseAnonKey =
-      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-    if (!supabaseUrl || !supabaseAnonKey) {
-      return () => {
-        window.removeEventListener('sproutly:live-sensor', handleWindowSensorEvent);
-      };
-    }
-
-    const realtimeClient = createClient(supabaseUrl, supabaseAnonKey);
-    const channel = realtimeClient
-      .channel(`sproutly:live:${activeDeviceId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'EnvParam',
-          ...(activeDeviceId !== 'ESP32-WIFIMANAGER-AP'
-            ? { filter: `device_id=eq.${activeDeviceId}` }
-            : {}),
-        },
-        (payload) => {
-          const parsed = parseRealtimeSensorRow(payload);
-          if (parsed) appendLiveReadings([parsed], activeDeviceId);
-        }
-      )
-      .on('broadcast', { event: 'sensor_reading' }, (msg) => {
-        const parsed = parseRealtimeSensorRow(msg);
-        if (parsed) appendLiveReadings([parsed], activeDeviceId);
-      })
-      .on('broadcast', { event: 'telemetry' }, (msg) => {
-        const parsed = parseRealtimeSensorRow(msg);
-        if (parsed) appendLiveReadings([parsed], activeDeviceId);
-      })
-      .subscribe();
-
-    return () => {
-      window.removeEventListener('sproutly:live-sensor', handleWindowSensorEvent);
-      realtimeClient.removeChannel(channel);
-    };
-  }, [hasConnectedDevice, activeDeviceId, appendLiveReadings]);
-
-  useEffect(() => {
-    pollLiveSensor();
-
-    const handleDeviceSync = () => {
-      setIsFetching(true);
-      pollLiveSensor();
-    };
-
-    window.addEventListener('sproutly:device-changed', handleDeviceSync);
-    window.addEventListener('focus', handleDeviceSync);
-
-    if (isLivePaused) {
-      return () => {
-        window.removeEventListener('sproutly:device-changed', handleDeviceSync);
-        window.removeEventListener('focus', handleDeviceSync);
-      };
-    }
-
-    const intervalId = setInterval(pollLiveSensor, 2500);
-    return () => {
-      clearInterval(intervalId);
-      window.removeEventListener('sproutly:device-changed', handleDeviceSync);
-      window.removeEventListener('focus', handleDeviceSync);
-    };
-  }, [pollLiveSensor, isLivePaused]);
-
   const activeConfig = metricConfig[selectedParameter];
   const {
     unit: graphUnit,
@@ -562,14 +526,20 @@ export default function ManualControllerPage() {
         }
 
         const date = new Date(sample.timestamp);
+        const dateLabel = date.toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+        });
+        const timeLabel = date.toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        });
+
         return {
           timestamp: sample.timestamp,
-          time: date.toLocaleTimeString('en-US', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: true,
-          }),
+          time: `${dateLabel}, ${timeLabel}`,
           value:
             selectedParameter === 'Sunlight'
               ? rawVal > 0
@@ -861,7 +831,7 @@ export default function ManualControllerPage() {
         </div>
       </div>
 
-      {/* LIVE SENSOR TELEMETRY CHART */}
+      {/* LIVE WEBSOCKET SENSOR TELEMETRY CHART */}
       <div
         className={`bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm mt-8 space-y-5 transition-all duration-500 ${
           isDisconnected ? 'grayscale opacity-80' : ''
@@ -881,19 +851,35 @@ export default function ManualControllerPage() {
                 <button
                   type="button"
                   onClick={() => setIsLivePaused((prev) => !prev)}
-                  title={isLivePaused ? 'Resume live sensor stream' : 'Pause live sensor stream'}
+                  title={
+                    isLivePaused
+                      ? 'Resume WebSocket sensor stream'
+                      : 'Pause WebSocket sensor stream'
+                  }
                   className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
                     isLivePaused
                       ? 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                      : wsStatus === 'connected'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                      : 'bg-sky-50 border-sky-200 text-sky-700 hover:bg-sky-100'
                   }`}
                 >
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      isLivePaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+                      isLivePaused
+                        ? 'bg-amber-500'
+                        : wsStatus === 'connected'
+                        ? 'bg-emerald-500 animate-pulse'
+                        : 'bg-sky-500 animate-pulse'
                     }`}
                   />
-                  <span>{isLivePaused ? 'Paused' : 'Live Sensor'}</span>
+                  <span>
+                    {isLivePaused
+                      ? 'Paused'
+                      : wsStatus === 'connected'
+                      ? 'Live'
+                      : 'Connecting WS...'}
+                  </span>
                 </button>
               )}
 
@@ -920,7 +906,7 @@ export default function ManualControllerPage() {
                 </button>
               )}
 
-              {!isDisconnected && currentStatus && !isFetching && (
+              {!isDisconnected && currentStatus && !isCheckingDevice && (
                 <span
                   className="text-[11px] font-bold px-2.5 py-0.5 rounded-full"
                   style={{
@@ -947,7 +933,7 @@ export default function ManualControllerPage() {
                   <>· 0 readings · No ESP32 device connected yet</>
                 ) : (
                   <>
-                    · {normalizedChartData.length} live reading
+                    · {normalizedChartData.length} WebSocket reading
                     {normalizedChartData.length === 1 ? '' : 's'}
                     {activeDeviceId ? ` · Sensor: ${activeDeviceId}` : ''}
                   </>
@@ -1011,7 +997,7 @@ export default function ManualControllerPage() {
         </div>
 
         {/* Timeframe Summary Strip */}
-        {!isFetching && (isDisconnected || chartSummary) && (
+        {!isCheckingDevice && (isDisconnected || chartSummary) && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
             {isDisconnected ? (
               selectedParameter === 'Sunlight' ? (
@@ -1155,13 +1141,13 @@ export default function ManualControllerPage() {
 
         {/* Chart Canvas */}
         <div className="w-full h-64 sm:h-80 bg-gray-50/50 border border-gray-100 rounded-xl p-3 sm:p-4 relative">
-          {isFetching && displayedChartData.length === 0 ? (
+          {isCheckingDevice ? (
             <div className="absolute inset-0 flex items-center justify-center text-sm text-gray-400 font-medium">
-              Connecting to live {selectedParameter.toLowerCase()} sensor stream...
+              Checking connected ESP32 device...
             </div>
           ) : displayedChartData.length === 0 ? (
             <div className="absolute inset-0 flex items-center justify-center text-sm text-gray-400 font-medium text-center px-4">
-              Waiting for live {selectedParameter.toLowerCase()} reading from sensor
+              Waiting for live {selectedParameter.toLowerCase()} WebSocket data from sensor
               {activeDeviceId ? ` (${activeDeviceId})` : ''}...
             </div>
           ) : (
@@ -1187,7 +1173,7 @@ export default function ManualControllerPage() {
                       fontSize={11}
                       tickLine={false}
                       axisLine={false}
-                      minTickGap={28}
+                      minTickGap={35}
                     />
                     <YAxis
                       domain={graphDomain}
@@ -1236,7 +1222,7 @@ export default function ManualControllerPage() {
                       fontSize={11}
                       tickLine={false}
                       axisLine={false}
-                      minTickGap={28}
+                      minTickGap={35}
                     />
                     <YAxis
                       domain={
