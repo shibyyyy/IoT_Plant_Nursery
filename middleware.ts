@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const ADMIN_ONLY_PATHS = ['/dashboard/user-roles', '/dashboard/audit-log'];
 
 export async function middleware(request: NextRequest) {
   // Allow Server Action RPC calls to pass through so they return a valid Flight payload
@@ -13,6 +14,9 @@ export async function middleware(request: NextRequest) {
   const sessionCookie = request.cookies.get('sproutly_session');
   const lastActiveCookie = request.cookies.get('sproutly_last_active');
   const { pathname } = new URL(request.url);
+  const isAdminRoute = ADMIN_ONLY_PATHS.some(
+    (route) => pathname === route || pathname.startsWith(`${route}/`)
+  );
 
   if (pathname.startsWith('/dashboard')) {
     if (!sessionCookie?.value) {
@@ -38,7 +42,7 @@ export async function middleware(request: NextRequest) {
         const res = await fetch(
           `${supabaseUrl}/rest/v1/UserAcc?username=ilike.${encodeURIComponent(
             sessionCookie.value
-          )}&select=status&limit=1`,
+          )}&select=status,role&limit=1`,
           {
             headers: {
               apikey: supabaseKey,
@@ -59,8 +63,18 @@ export async function middleware(request: NextRequest) {
             redirectResponse.cookies.delete('sproutly_last_active');
             return redirectResponse;
           }
+
+          const roleLower = (user?.role || '').trim().toLowerCase();
+          if (isAdminRoute && roleLower !== 'admin') {
+            return NextResponse.redirect(new URL('/dashboard', request.url));
+          }
+        } else if (isAdminRoute) {
+          return NextResponse.redirect(new URL('/dashboard', request.url));
         }
       } catch {
+        if (isAdminRoute) {
+          return NextResponse.redirect(new URL('/dashboard', request.url));
+        }
         // Ignore transient network errors; DashboardLayout polling handles recovery
       }
     }

@@ -432,7 +432,6 @@ export async function fetchDashboardDataAction(metricFilter: string) {
     const loggedInUsername = cookieStore.get('sproutly_session')?.value;
 
     if (!hasValidSession(cookieStore)) {
-      cookieStore.delete('sproutly_connected_device');
       return {
         success: true,
         hasConnectedDevice: false,
@@ -682,7 +681,6 @@ export async function fetchExportEnvDataAction(params: {
   try {
     const cookieStore = await cookies();
     if (!hasValidSession(cookieStore)) {
-      cookieStore.delete('sproutly_connected_device');
       return {
         success: false,
         error: 'There is currently no device connected. Please connect your device first.',
@@ -1031,7 +1029,6 @@ export async function getSavedEsp32LinkAction() {
   try {
     const cookieStore = await cookies();
     if (!hasValidSession(cookieStore)) {
-      cookieStore.delete('sproutly_connected_device');
       return { success: true, savedDevice: null };
     }
 
@@ -1039,7 +1036,6 @@ export async function getSavedEsp32LinkAction() {
       cookieStore.get('sproutly_connected_device')?.value
     );
     if (!parsed) {
-      cookieStore.delete('sproutly_connected_device');
       return { success: true, savedDevice: null };
     }
 

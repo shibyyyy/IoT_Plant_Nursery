@@ -1,16 +1,7 @@
 // app/dashboard/audit-log/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
-
-const getSupabase = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  if (!supabaseUrl || !supabaseKey) {
-    throw new Error('Missing Supabase server configuration.');
-  }
-  return createClient(supabaseUrl, supabaseKey);
-};
+import { getSupabaseAdmin, requireAdmin } from '../rbac';
 
 const roleColors: Record<string, string> = {
   admin: 'bg-purple-100 text-purple-700',
@@ -26,9 +17,13 @@ const normalizeRoleKey = (role: string) => {
 
 export async function fetchAuditLogsAction() {
   try {
-    const supabase = getSupabase();
+    const auth = await requireAdmin();
+    if (!auth.authorized) {
+      return { success: false, logs: [], error: auth.error };
+    }
 
-    // Fetch Audit table and embed UserAcc details including 'profile'
+    const supabase = getSupabaseAdmin();
+
     const { data: auditData, error: auditError } = await supabase
       .from('Audit')
       .select(`
@@ -67,13 +62,14 @@ export async function fetchAuditLogsAction() {
       const role = log.UserAcc?.role || 'User';
       const profile = log.UserAcc?.profile || null;
 
-      const initials = String(username)
-        .split(' ')
-        .filter(Boolean)
-        .map((n: string) => n[0])
-        .join('')
-        .substring(0, 2)
-        .toUpperCase() || 'US';
+      const initials =
+        String(username)
+          .split(' ')
+          .filter(Boolean)
+          .map((n: string) => n[0])
+          .join('')
+          .substring(0, 2)
+          .toUpperCase() || 'US';
 
       const roleKey = normalizeRoleKey(String(role));
       const avatarBg = roleColors[roleKey] || roleColors['default'];

@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  allowedDevOrigins: ['172.29.176.1'],
+  allowedDevOrigins: ['192.168.1.4'],
   experimental: {
     serverActions: {
       bodySizeLimit: '4mb',

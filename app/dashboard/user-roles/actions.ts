@@ -1,20 +1,20 @@
 // app/dashboard/user-roles/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
 import { revalidatePath } from 'next/cache';
 import { cookies } from 'next/headers';
 import bcrypt from 'bcryptjs';
 import nodemailer from 'nodemailer';
+import {
+  getSupabaseAdmin,
+  isAdminRole,
+  isDeactivatedStatus,
+  requireAdmin,
+  requireAuthenticatedUser,
+} from '../rbac';
 
-const getSupabase = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  if (!supabaseUrl || !supabaseKey) {
-    throw new Error('Missing Supabase server configuration.');
-  }
-  return createClient(supabaseUrl, supabaseKey);
-};
+const ALLOWED_ROLES = new Set(['admin', 'administrator', 'staff']);
+const ALLOWED_STATUSES = new Set(['active', 'deactivated', 'inactive']);
 
 const escapeHtml = (value: string) =>
   value
@@ -23,16 +23,6 @@ const escapeHtml = (value: string) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-
-const isAdminRole = (role?: string | null) => {
-  const normalized = (role || '').trim().toLowerCase();
-  return normalized === 'administrator' || normalized === 'admin';
-};
-
-const isDeactivatedStatus = (status?: string | null) => {
-  const normalized = (status || 'Active').trim().toLowerCase();
-  return normalized === 'deactivated' || normalized === 'inactive';
-};
 
 const getTransporter = () => {
   if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
@@ -49,15 +39,16 @@ const getTransporter = () => {
   });
 };
 
-export async function updateLastSeenAction(username: string) {
-  const cleanUsername = typeof username === 'string' ? username.trim() : '';
-  if (!cleanUsername) return;
+export async function updateLastSeenAction(_username?: string) {
   try {
-    const supabase = getSupabase();
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) return;
+
+    const supabase = getSupabaseAdmin();
     await supabase
       .from('UserAcc')
       .update({ last_seen: new Date().toISOString() })
-      .ilike('username', cleanUsername);
+      .eq('AccID', auth.user.AccID);
   } catch {
     // Silent catch to prevent background polling noise
   }
@@ -69,9 +60,24 @@ export async function fetchUsersDataAction(
   statusFilter = 'All statuses'
 ) {
   try {
-    const supabase = getSupabase();
+    const auth = await requireAdmin();
+    if (!auth.authorized) {
+      return {
+        success: false,
+        users: [],
+        metrics: {
+          totalAccounts: 0,
+          activeCount: 0,
+          onlineCount: 0,
+          adminCount: 0,
+          deactivatedCount: 0,
+        },
+        error: auth.error,
+      };
+    }
 
-    // Optimized: Fetch only non-sensitive display columns instead of '*'
+    const supabase = getSupabaseAdmin();
+
     const { data: users, error } = await supabase
       .from('UserAcc')
       .select('AccID, username, email, role, status, last_seen, profile')
@@ -87,7 +93,6 @@ export async function fetchUsersDataAction(
     let adminCount = 0;
     let deactivatedCount = 0;
 
-    // Single pass to compute Total, Online, and Deactivated account metrics
     for (const u of users) {
       const deactivated = isDeactivatedStatus(u.status);
 
@@ -154,6 +159,11 @@ export async function fetchUsersDataAction(
 }
 
 export async function addUserAction(rawEmail: string) {
+  const auth = await requireAdmin();
+  if (!auth.authorized) {
+    return { error: auth.error };
+  }
+
   const email = rawEmail?.trim().toLowerCase();
 
   if (!email) {
@@ -165,7 +175,6 @@ export async function addUserAction(rawEmail: string) {
     return { error: 'Please enter a valid email address.' };
   }
 
-  // Strip "@gmail.com" (or any "@domain") to form the default username & password
   const baseCredential = email.replace(/@gmail\.com$/i, '').split('@')[0].trim();
 
   if (!baseCredential) {
@@ -173,9 +182,8 @@ export async function addUserAction(rawEmail: string) {
   }
 
   try {
-    const supabase = getSupabase();
+    const supabase = getSupabaseAdmin();
 
-    // 1. Parameterized checks for duplicate email or generated username
     const { data: existingByEmail, error: emailLookupError } = await supabase
       .from('UserAcc')
       .select('email')
@@ -200,7 +208,6 @@ export async function addUserAction(rawEmail: string) {
       };
     }
 
-    // 2. Create default UserSettings row for the new active user
     const { data: newSetting, error: settingError } = await supabase
       .from('UserSettings')
       .insert([
@@ -217,11 +224,9 @@ export async function addUserAction(rawEmail: string) {
 
     if (settingError) throw settingError;
 
-    // 3. Hash the derived password (same as username)
     const salt = bcrypt.genSaltSync(10);
     const hashedPassword = bcrypt.hashSync(baseCredential, salt);
 
-    // 4. Insert the new active Staff account
     const { data: insertedUser, error: insertError } = await supabase
       .from('UserAcc')
       .insert([
@@ -244,7 +249,6 @@ export async function addUserAction(rawEmail: string) {
       throw insertError;
     }
 
-    // 5. Email the credentials to the user (roll back DB records if sending fails)
     try {
       const transporter = getTransporter();
       const rawLoginUrl = process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000';
@@ -292,44 +296,49 @@ export async function addUserAction(rawEmail: string) {
 }
 
 export async function updateUserRoleAction(accId: any, newRole: string) {
+  const auth = await requireAdmin();
+  if (!auth.authorized) {
+    return { error: auth.error };
+  }
+
   if (!accId) {
     return { error: 'Invalid account ID (undefined)' };
   }
 
-  try {
-    const supabase = getSupabase();
-    const cookieStore = await cookies();
-    const currentUsername = cookieStore.get('sproutly_session')?.value?.trim();
+  const normalizedRole = (newRole || '').trim().toLowerCase();
+  if (!ALLOWED_ROLES.has(normalizedRole)) {
+    return { error: 'Invalid role specified.' };
+  }
 
+  try {
+    const supabase = getSupabaseAdmin();
+    const cookieStore = await cookies();
     let didDemoteSelf = false;
 
     if (isAdminRole(newRole)) {
       const { data: targetUser } = await supabase
         .from('UserAcc')
-        .select('username')
+        .select('AccID, username')
         .eq('AccID', accId)
         .maybeSingle();
 
-      if (
-        targetUser &&
-        currentUsername &&
-        targetUser.username.toLowerCase() !== currentUsername.toLowerCase()
-      ) {
+      if (targetUser && targetUser.AccID !== auth.user.AccID) {
         const { error: demoteError } = await supabase
           .from('UserAcc')
           .update({ role: 'Staff' })
-          .ilike('username', currentUsername);
+          .eq('AccID', auth.user.AccID);
 
         if (demoteError) throw demoteError;
 
         cookieStore.delete('sproutly_session');
+        cookieStore.delete('sproutly_last_active');
         didDemoteSelf = true;
       }
     }
 
     const { error } = await supabase
       .from('UserAcc')
-      .update({ role: newRole })
+      .update({ role: newRole.trim() })
       .eq('AccID', accId);
 
     if (error) throw error;
@@ -342,12 +351,22 @@ export async function updateUserRoleAction(accId: any, newRole: string) {
 }
 
 export async function updateUserStatusAction(accId: any, newStatus: string) {
+  const auth = await requireAdmin();
+  if (!auth.authorized) {
+    return { error: auth.error };
+  }
+
   if (!accId) {
     return { error: 'Invalid account ID (undefined)' };
   }
 
+  const normalizedStatus = (newStatus || '').trim().toLowerCase();
+  if (!ALLOWED_STATUSES.has(normalizedStatus)) {
+    return { error: 'Invalid status specified.' };
+  }
+
   try {
-    const supabase = getSupabase();
+    const supabase = getSupabaseAdmin();
     const { data: targetUser } = await supabase
       .from('UserAcc')
       .select('role, SettingID, status')
@@ -358,9 +377,9 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
       return { error: 'Administrator accounts cannot be deactivated.' };
     }
 
-    const updatePayload: any = { status: newStatus };
+    const updatePayload: any = { status: newStatus.trim() };
 
-    if (newStatus.toLowerCase() === 'active' && (!targetUser || !targetUser.SettingID)) {
+    if (normalizedStatus === 'active' && (!targetUser || !targetUser.SettingID)) {
       const { data: newSetting, error: settingError } = await supabase
         .from('UserSettings')
         .insert([

@@ -170,9 +170,9 @@ export default function SettingsPage() {
               </div>
               <hr className="border-purple-100/50" />
               <div className="flex items-center justify-between py-3">
-                <div className="text-[#1da055] font-semibold text-lg">Rain level</div>
+                <div className="text-[#1da055] font-semibold text-lg">Sunlight exposure</div>
                 <ToggleSwitch
-                  label="Toggle rain level notifications"
+                  label="Toggle sunlight exposure notifications"
                   checked={notRain}
                   disabled={isUpdating}
                   onChange={() => handleSingleToggle(setNotRain, !notRain)}

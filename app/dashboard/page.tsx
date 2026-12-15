@@ -753,34 +753,18 @@ export default function DashboardPage() {
           const wasExposed = prev.sunlight > 0 || sunlightExposureStartMsRef.current !== null;
           const isNowExposed = nextSunlight > 0;
 
-          if (!wasExposed && isNowExposed) {
-            // Exposure started: begin ticking accumulated seconds
-            sunlightExposureStartMsRef.current = Date.now();
-            setLiveSunlightSeconds(0);
-          } else if (wasExposed && !isNowExposed) {
-            // Returned back to shaded: save accumulated seconds to EnvParam and reset to 0
-            const accumulatedSeconds =
-              sunlightExposureStartMsRef.current !== null
-                ? Math.max(1, Math.round((Date.now() - sunlightExposureStartMsRef.current) / 1000))
-                : Math.max(1, liveSunlightSecondsRef.current);
-
+          if (isNowExposed) {
+            if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration >= 0) {
+              sunlightExposureStartMsRef.current = Date.now() - payload.sunlight_duration * 1000;
+              setLiveSunlightSeconds(Math.floor(payload.sunlight_duration));
+            } else if (!wasExposed) {
+              sunlightExposureStartMsRef.current = Date.now();
+              setLiveSunlightSeconds(0);
+            }
+          } else if (wasExposed) {
+            // Reset live UI counter on shade; ESP32 persists the accumulated total at the 5-min upload
             sunlightExposureStartMsRef.current = null;
             setLiveSunlightSeconds(0);
-
-            saveSunlightExposureAction({
-              accumulatedSeconds,
-              temperature: nextTemp,
-              soil: nextSoil,
-              water_lvl: nextWater,
-            })
-              .then((saveRes) => {
-                if (saveRes?.success) {
-                  loadData(true);
-                }
-              })
-              .catch((err) => {
-                console.error('Failed to save accumulated sunlight seconds:', err);
-              });
           }
 
           return {

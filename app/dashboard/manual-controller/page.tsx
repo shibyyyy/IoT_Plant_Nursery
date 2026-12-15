@@ -23,20 +23,12 @@ import {
 } from './actions';
 
 type ParameterKey = 'Temperature' | 'Soil Moisture' | 'Sunlight' | 'Water Reservoir';
-type TimelineKey = '15m' | '1h' | '6h' | '24h';
 type StatusLevel = 'Safe' | 'Warning' | 'Danger';
 
 const DEFAULT_PARAMETER: ParameterKey = 'Temperature';
-const DEFAULT_TIMELINE: TimelineKey = '15m';
 const MAX_LIVE_BUFFER_POINTS = 240;
+const BUFFER_RETENTION_MS = 24 * 60 * 60 * 1000;
 const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
-
-const TIMELINE_WINDOW_MS: Record<TimelineKey, number> = {
-  '15m': 15 * 60 * 1000,
-  '1h': 60 * 60 * 1000,
-  '6h': 6 * 60 * 60 * 1000,
-  '24h': 24 * 60 * 60 * 1000,
-};
 
 const PARAMETER_OPTIONS: { key: ParameterKey; label: string }[] = [
   { key: 'Temperature', label: 'Temperature' },
@@ -44,8 +36,6 @@ const PARAMETER_OPTIONS: { key: ParameterKey; label: string }[] = [
   { key: 'Sunlight', label: 'Sunlight' },
   { key: 'Water Reservoir', label: 'Water Tank' },
 ];
-
-const TIMELINE_OPTIONS: TimelineKey[] = ['15m', '1h', '6h', '24h'];
 
 const metricConfig: Record<
   ParameterKey,
@@ -201,7 +191,6 @@ export default function ManualControllerPage() {
   const [shadeState, setShadeState] = useState(false);
 
   const [selectedParameter, setSelectedParameter] = useState<ParameterKey>(DEFAULT_PARAMETER);
-  const [selectedTimeline, setSelectedTimeline] = useState<TimelineKey>(DEFAULT_TIMELINE);
   const [liveBuffer, setLiveBuffer] = useState<LiveSensorReading[]>([]);
   const [isLivePaused, setIsLivePaused] = useState(false);
   const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>(
@@ -219,8 +208,7 @@ export default function ManualControllerPage() {
   }, [activeDeviceId]);
 
   const isDisconnected = !isCheckingDevice && !hasConnectedDevice;
-  const isFiltered =
-    selectedParameter !== DEFAULT_PARAMETER || selectedTimeline !== DEFAULT_TIMELINE;
+  const isFiltered = selectedParameter !== DEFAULT_PARAMETER;
 
   const resetEquipmentUi = useCallback(() => {
     setPumpState(false);
@@ -240,7 +228,7 @@ export default function ManualControllerPage() {
           isoTime: new Date(normalizedTs).toISOString(),
         };
 
-        const cutoff = Date.now() - TIMELINE_WINDOW_MS['24h'];
+        const cutoff = Date.now() - BUFFER_RETENTION_MS;
         const updated = [...prev.filter((item) => item.timestamp >= cutoff), sample].slice(
           -MAX_LIVE_BUFFER_POINTS
         );
@@ -273,7 +261,7 @@ export default function ManualControllerPage() {
       }
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const cutoff = Date.now() - TIMELINE_WINDOW_MS['24h'];
+        const cutoff = Date.now() - BUFFER_RETENTION_MS;
         const valid = parsed
           .filter((item) => item && typeof item.timestamp === 'number' && item.timestamp >= cutoff)
           .slice(-MAX_LIVE_BUFFER_POINTS);
@@ -470,14 +458,8 @@ export default function ManualControllerPage() {
     setSelectedParameter(nextParam);
   };
 
-  const handleSelectTimeline = (nextTimeline: TimelineKey) => {
-    if (nextTimeline === selectedTimeline) return;
-    setSelectedTimeline(nextTimeline);
-  };
-
   const handleBackToLive = () => {
     setSelectedParameter(DEFAULT_PARAMETER);
-    setSelectedTimeline(DEFAULT_TIMELINE);
     setIsLivePaused(false);
   };
 
@@ -503,52 +485,47 @@ export default function ManualControllerPage() {
   );
 
   const normalizedChartData = useMemo(() => {
-    const windowMs = TIMELINE_WINDOW_MS[selectedTimeline];
-    const cutoff = Date.now() - windowMs;
+    return liveBuffer.map((sample) => {
+      let rawVal = 0;
+      switch (selectedParameter) {
+        case 'Temperature':
+          rawVal = sample.temperature;
+          break;
+        case 'Soil Moisture':
+          rawVal = sample.soil;
+          break;
+        case 'Sunlight':
+          rawVal = sample.sunlight;
+          break;
+        case 'Water Reservoir':
+          rawVal = sample.water_lvl;
+          break;
+      }
 
-    return liveBuffer
-      .filter((sample) => sample.timestamp >= cutoff)
-      .map((sample) => {
-        let rawVal = 0;
-        switch (selectedParameter) {
-          case 'Temperature':
-            rawVal = sample.temperature;
-            break;
-          case 'Soil Moisture':
-            rawVal = sample.soil;
-            break;
-          case 'Sunlight':
-            rawVal = sample.sunlight;
-            break;
-          case 'Water Reservoir':
-            rawVal = sample.water_lvl;
-            break;
-        }
-
-        const date = new Date(sample.timestamp);
-        const dateLabel = date.toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-        });
-        const timeLabel = date.toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: true,
-        });
-
-        return {
-          timestamp: sample.timestamp,
-          time: `${dateLabel}, ${timeLabel}`,
-          value:
-            selectedParameter === 'Sunlight'
-              ? rawVal > 0
-                ? 1
-                : 0
-              : Number(rawVal.toFixed(1)),
-        };
+      const date = new Date(sample.timestamp);
+      const dateLabel = date.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
       });
-  }, [liveBuffer, selectedParameter, selectedTimeline]);
+      const timeLabel = date.toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      });
+
+      return {
+        timestamp: sample.timestamp,
+        time: `${dateLabel}, ${timeLabel}`,
+        value:
+          selectedParameter === 'Sunlight'
+            ? rawVal > 0
+              ? 1
+              : 0
+            : Number(rawVal.toFixed(1)),
+      };
+    });
+  }, [liveBuffer, selectedParameter]);
 
   const displayedChartData = isDisconnected
     ? disconnectedPlaceholderChartData
@@ -972,31 +949,10 @@ export default function ManualControllerPage() {
                 );
               })}
             </div>
-
-            <div
-              role="group"
-              aria-label="Telemetry timeframe filter"
-              className="inline-flex bg-gray-100/90 p-1 rounded-xl gap-1"
-            >
-              {TIMELINE_OPTIONS.map((time) => (
-                <button
-                  key={time}
-                  type="button"
-                  onClick={() => handleSelectTimeline(time)}
-                  className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
-                    selectedTimeline === time
-                      ? 'bg-white text-gray-900 shadow-sm'
-                      : 'text-gray-500 hover:text-gray-800'
-                  }`}
-                >
-                  {time}
-                </button>
-              ))}
-            </div>
           </div>
         </div>
 
-        {/* Timeframe Summary Strip */}
+        {/* Summary Strip */}
         {!isCheckingDevice && (isDisconnected || chartSummary) && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
             {isDisconnected ? (
@@ -1022,7 +978,7 @@ export default function ManualControllerPage() {
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      Exposure Frequency ({selectedTimeline})
+                      Exposure Frequency
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
@@ -1037,19 +993,19 @@ export default function ManualControllerPage() {
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      {selectedTimeline} Low
+                      Low
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      {selectedTimeline} Avg
+                      Avg
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      {selectedTimeline} Peak
+                      Peak
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
@@ -1086,7 +1042,7 @@ export default function ManualControllerPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Exposure Frequency ({selectedTimeline})
+                    Exposure Frequency
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.exposurePct}%
@@ -1109,7 +1065,7 @@ export default function ManualControllerPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    {selectedTimeline} Low
+                    Low
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.min}
@@ -1118,7 +1074,7 @@ export default function ManualControllerPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    {selectedTimeline} Avg
+                    Avg
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.avg}
@@ -1127,7 +1083,7 @@ export default function ManualControllerPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    {selectedTimeline} Peak
+                    Peak
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.max}
