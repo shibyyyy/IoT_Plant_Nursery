@@ -426,7 +426,12 @@ export async function updateParameterNotificationSettingAction(
   }
 }
 
-export async function fetchDashboardDataAction(metricFilter: string) {
+export async function fetchDashboardDataAction(
+  metricFilter: string,
+  selectedDate?: string,
+  fromIso?: string,
+  toIso?: string
+) {
   try {
     const cookieStore = await cookies();
     const loggedInUsername = cookieStore.get('sproutly_session')?.value;
@@ -497,7 +502,7 @@ export async function fetchDashboardDataAction(metricFilter: string) {
       };
     }
 
-    // 1. Fetch the latest EnvParam reading scoped to the connected device
+    // 1. Fetch the latest overall EnvParam reading scoped to the connected device (for the 4 cards)
     const { data: latestRow, error: latestError } = await supabase
       .from('EnvParam')
       .select('*')
@@ -555,7 +560,48 @@ export async function fetchDashboardDataAction(metricFilter: string) {
       if (fallbackPlant?.name) plantName = fallbackPlant.name;
     }
 
-    // 3. Fetch chart history scoped to the connected device
+    // 3. Resolve target day boundaries (prefers exact browser-computed local UTC ISO bounds)
+    let rangeStartIso: string;
+    let rangeEndIso: string;
+
+    const parsedFrom = fromIso ? new Date(fromIso) : null;
+    const parsedTo = toIso ? new Date(toIso) : null;
+
+    if (
+      parsedFrom &&
+      parsedTo &&
+      !Number.isNaN(parsedFrom.getTime()) &&
+      !Number.isNaN(parsedTo.getTime()) &&
+      parsedFrom <= parsedTo
+    ) {
+      rangeStartIso = parsedFrom.toISOString();
+      rangeEndIso = parsedTo.toISOString();
+    } else if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      rangeStartIso = new Date(`${selectedDate}T00:00:00.000`).toISOString();
+      rangeEndIso = new Date(`${selectedDate}T23:59:59.999`).toISOString();
+    } else {
+      const now = new Date();
+      rangeStartIso = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        0,
+        0,
+        0,
+        0
+      ).toISOString();
+      rangeEndIso = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        23,
+        59,
+        59,
+        999
+      ).toISOString();
+    }
+
+    // 4. Fetch ONLY readings within the selected day for the connected device
     let chartHistory: any[] = [];
 
     const dataKeyMap: Record<string, string> = {
@@ -568,76 +614,59 @@ export async function fetchDashboardDataAction(metricFilter: string) {
 
     const targetDataKey = dataKeyMap[metricFilter] || 'temperature';
 
-    if (!latestError && latestRow) {
-      let historyQuery = supabase
-        .from('EnvParam')
-        .select('*')
-        .eq('device_id', activeDeviceId)
-        .order('created_at', { ascending: false })
-        .limit(30);
+    const { data: historyData, error: historyError } = await supabase
+      .from('EnvParam')
+      .select('*')
+      .eq('device_id', activeDeviceId)
+      .gte('created_at', rangeStartIso)
+      .lte('created_at', rangeEndIso)
+      .order('created_at', { ascending: true })
+      .limit(1000);
 
-      if (latestRow.created_at) {
-        historyQuery = historyQuery.lte('created_at', latestRow.created_at);
-      }
-
-      const { data: historyData, error: historyError } = await historyQuery;
-
-      if (!historyError && historyData) {
-        const chronological = [...historyData].reverse();
-
-        const lastEntry = chronological[chronological.length - 1];
-        if (!lastEntry || lastEntry.created_at !== latestRow.created_at) {
-          chronological.push(latestRow);
-        } else {
-          chronological[chronological.length - 1] = latestRow;
-        }
-
-        const minuteBuckets = new Set<string>();
-        let hasSubMinuteReadings = false;
-        for (const item of chronological) {
-          const d = new Date(item.created_at);
-          if (!isNaN(d.getTime())) {
-            const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()} ${d.getHours()}:${d.getMinutes()}`;
-            if (minuteBuckets.has(key)) {
-              hasSubMinuteReadings = true;
-              break;
-            }
-            minuteBuckets.add(key);
+    if (!historyError && historyData) {
+      const minuteBuckets = new Set<string>();
+      let hasSubMinuteReadings = false;
+      for (const item of historyData) {
+        const d = new Date(item.created_at);
+        if (!isNaN(d.getTime())) {
+          const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()} ${d.getHours()}:${d.getMinutes()}`;
+          if (minuteBuckets.has(key)) {
+            hasSubMinuteReadings = true;
+            break;
           }
+          minuteBuckets.add(key);
         }
-
-        chartHistory = chronological.map((item) => {
-          const dateObj = new Date(item.created_at);
-          const dateLabel = isNaN(dateObj.getTime())
-            ? ''
-            : dateObj.toLocaleDateString([], {
-                month: 'short',
-                day: 'numeric',
-              });
-          const timeLabel = isNaN(dateObj.getTime())
-            ? ''
-            : dateObj.toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-                ...(hasSubMinuteReadings ? { second: '2-digit' } : {}),
-              });
-
-          // Combined date + time label for complete visibility in the chart
-          const dateTimeLabel = dateLabel ? `${dateLabel}, ${timeLabel}` : timeLabel;
-
-          const accumulatedSunSec = Number(item.sunlight ?? 0);
-          return {
-            created_at: item.created_at ?? null,
-            date: dateLabel,
-            time: dateTimeLabel,
-            value: item[targetDataKey] ?? 0,
-            voltage: item.voltage ?? 0,
-            sunlight: accumulatedSunSec,
-            sunlight_duration: accumulatedSunSec > 0 ? accumulatedSunSec : null,
-            status: accumulatedSunSec > 0 ? 'Exposed' : 'Shaded',
-          };
-        });
       }
+
+      chartHistory = historyData.map((item) => {
+        const dateObj = new Date(item.created_at);
+        const dateLabel = isNaN(dateObj.getTime())
+          ? ''
+          : dateObj.toLocaleDateString([], {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            });
+        const timeLabel = isNaN(dateObj.getTime())
+          ? ''
+          : dateObj.toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+              ...(hasSubMinuteReadings ? { second: '2-digit' } : {}),
+            });
+
+        const accumulatedSunSec = Number(item.sunlight ?? 0);
+        return {
+          created_at: item.created_at ?? null,
+          date: dateLabel,
+          time: timeLabel,
+          value: item[targetDataKey] ?? 0,
+          voltage: item.voltage ?? 0,
+          sunlight: accumulatedSunSec,
+          sunlight_duration: accumulatedSunSec > 0 ? accumulatedSunSec : null,
+          status: accumulatedSunSec > 0 ? 'Exposed' : 'Shaded',
+        };
+      });
     }
 
     return {

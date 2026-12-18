@@ -326,16 +326,9 @@ export default function ManualControllerPage() {
     };
 
     window.addEventListener('sproutly:device-changed', handleDeviceSync);
-    window.addEventListener('focus', handleDeviceSync);
-
-    const intervalId = setInterval(() => {
-      syncGlobalManualState();
-    }, 3000);
 
     return () => {
-      clearInterval(intervalId);
       window.removeEventListener('sproutly:device-changed', handleDeviceSync);
-      window.removeEventListener('focus', handleDeviceSync);
     };
   }, [syncConnectedDevice, syncGlobalManualState]);
 

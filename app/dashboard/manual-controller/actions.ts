@@ -251,7 +251,6 @@ export async function handleModeToggleAction(isManual: boolean) {
       revalidatePath('/dashboard/care-activity');
     }
 
-    revalidatePath('/dashboard/manual-controller');
     return { success: true };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);

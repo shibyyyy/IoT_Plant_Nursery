@@ -43,7 +43,6 @@ import {
 } from './actions';
 
 type MetricKey = 'Temperature' | 'Soil Moisture' | 'Sunlight' | 'Water Tank';
-type SampleWindow = '10' | '20' | 'ALL';
 type ExportRangeType = 'today' | 'week' | 'month' | 'custom';
 type ExportMetricOption = 'ALL' | MetricKey;
 
@@ -292,6 +291,18 @@ function formatDateInputLocal(date: Date): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+function getLocalDayBoundsIso(dateStr: string): { fromIso: string; toIso: string } {
+  const start = new Date(`${dateStr}T00:00:00.000`);
+  const end = new Date(`${dateStr}T23:59:59.999`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    const now = new Date();
+    const fallbackStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const fallbackEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    return { fromIso: fallbackStart.toISOString(), toIso: fallbackEnd.toISOString() };
+  }
+  return { fromIso: start.toISOString(), toIso: end.toISOString() };
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -452,7 +463,9 @@ export default function DashboardPage() {
 
   const [chartHistory, setChartHistory] = useState<any[]>([]);
   const [metricFilter, setMetricFilter] = useState<MetricKey>('Temperature');
-  const [sampleWindow, setSampleWindow] = useState<SampleWindow>('20');
+  const [todayDateStr, setTodayDateStr] = useState<string>(() => formatDateInputLocal(new Date()));
+  const [selectedDate, setSelectedDate] = useState<string>(() => formatDateInputLocal(new Date()));
+  const isViewingToday = selectedDate === todayDateStr;
   const [isLivePaused, setIsLivePaused] = useState(false);
 
   const [isEditingName, setIsEditingName] = useState(false);
@@ -473,8 +486,6 @@ export default function DashboardPage() {
     text: string;
   } | null>(null);
   const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
-
-  const todayDateStr = useMemo(() => formatDateInputLocal(new Date()), []);
 
   // Export PDF Modal States
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
@@ -503,16 +514,36 @@ export default function DashboardPage() {
   const hasCompletedInitialScanRef = useRef(false);
   const sunlightExposureStartMsRef = useRef<number | null>(null);
   const liveSunlightSecondsRef = useRef<number>(0);
+  const latestSunlightStateRef = useRef<number>(0);
+  const lastSavedEnvCreatedAtMsRef = useRef<number | null>(null);
+  const selectedDateRef = useRef<string>(selectedDate);
+  const chartRequestIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    selectedDateRef.current = selectedDate;
+  }, [selectedDate]);
 
   useEffect(() => {
     liveSunlightSecondsRef.current = liveSunlightSeconds;
   }, [liveSunlightSeconds]);
 
   useEffect(() => {
+    latestSunlightStateRef.current = latestStats.sunlight;
+  }, [latestStats.sunlight]);
+
+  const resetLiveSunlightAfterSave = useCallback((isCurrentlyExposed: boolean) => {
+    liveSunlightSecondsRef.current = 0;
+    setLiveSunlightSeconds(0);
+    sunlightExposureStartMsRef.current = isCurrentlyExposed ? Date.now() : null;
+  }, []);
+
+  useEffect(() => {
     activeDeviceIdRef.current = activeDeviceId;
     if (!activeDeviceId) {
       liveTelemetryDeviceIdRef.current = null;
       sunlightExposureStartMsRef.current = null;
+      liveSunlightSecondsRef.current = 0;
+      lastSavedEnvCreatedAtMsRef.current = null;
       setLiveSunlightSeconds(0);
     }
   }, [activeDeviceId]);
@@ -541,31 +572,42 @@ export default function DashboardPage() {
 
   const isDisconnected = isMounted && !loadingDb && !hasConnectedDevice;
 
-  // Ticks accumulated seconds every 1s while exposed; returns immediately to 0 when shaded
+  // Ticks accumulated seconds every 1s while exposed; pauses on shade and resets only after saving to the database
   useEffect(() => {
-    if (!isMounted || !hasConnectedDevice || latestStats.sunlight <= 0) {
+    if (!isMounted || !hasConnectedDevice) {
       sunlightExposureStartMsRef.current = null;
+      liveSunlightSecondsRef.current = 0;
       setLiveSunlightSeconds(0);
       return;
     }
 
+    if (latestStats.sunlight <= 0) {
+      if (sunlightExposureStartMsRef.current !== null) {
+        const elapsedSec = Math.max(
+          0,
+          Math.floor((Date.now() - sunlightExposureStartMsRef.current) / 1000)
+        );
+        const preservedSec = Math.max(liveSunlightSecondsRef.current, elapsedSec);
+        liveSunlightSecondsRef.current = preservedSec;
+        setLiveSunlightSeconds(preservedSec);
+        sunlightExposureStartMsRef.current = null;
+      }
+      return;
+    }
+
     if (sunlightExposureStartMsRef.current === null) {
-      const initialOffsetMs =
-        typeof latestStats.sunlight_duration === 'number' && latestStats.sunlight_duration > 0
-          ? latestStats.sunlight_duration * 1000
-          : 0;
-      sunlightExposureStartMsRef.current = Date.now() - initialOffsetMs;
+      sunlightExposureStartMsRef.current = Date.now() - liveSunlightSecondsRef.current * 1000;
     }
 
     const updateElapsed = () => {
       if (sunlightExposureStartMsRef.current === null) {
-        setLiveSunlightSeconds(0);
         return;
       }
       const elapsedSec = Math.max(
         0,
         Math.floor((Date.now() - sunlightExposureStartMsRef.current) / 1000)
       );
+      liveSunlightSecondsRef.current = elapsedSec;
       setLiveSunlightSeconds(elapsedSec);
     };
 
@@ -575,17 +617,23 @@ export default function DashboardPage() {
     return () => {
       window.clearInterval(tickInterval);
     };
-  }, [isMounted, hasConnectedDevice, latestStats.sunlight, latestStats.sunlight_duration]);
+  }, [isMounted, hasConnectedDevice, latestStats.sunlight]);
 
   const loadData = useCallback(
     async (force = false) => {
       if ((isFetchingRef.current && !force) || isSessionExpiredRef.current) return;
       isFetchingRef.current = true;
       const requestEpoch = connectionEpochRef.current;
+      const requestId = ++chartRequestIdRef.current;
 
       try {
-        const res = await fetchDashboardDataAction(metricFilter);
-        if (requestEpoch !== connectionEpochRef.current || isAutoDisconnectingRef.current) {
+        const { fromIso, toIso } = getLocalDayBoundsIso(selectedDate);
+        const res = await fetchDashboardDataAction(metricFilter, selectedDate, fromIso, toIso);
+        if (
+          requestEpoch !== connectionEpochRef.current ||
+          requestId !== chartRequestIdRef.current ||
+          isAutoDisconnectingRef.current
+        ) {
           return;
         }
 
@@ -598,11 +646,35 @@ export default function DashboardPage() {
           if (!connected) {
             liveTelemetryDeviceIdRef.current = null;
             sunlightExposureStartMsRef.current = null;
+            liveSunlightSecondsRef.current = 0;
+            lastSavedEnvCreatedAtMsRef.current = null;
             setLiveSunlightSeconds(0);
             setSavedLinkedDevice(null);
             notifyDeviceChanged(null);
             setLatestStats(res.latestStats);
           } else {
+            const parsedCreatedAtMs = res.latestStats.created_at
+              ? Date.parse(res.latestStats.created_at)
+              : NaN;
+            const hasValidCreatedAtMs = Number.isFinite(parsedCreatedAtMs);
+            const hasNewSavedRow =
+              lastSavedEnvCreatedAtMsRef.current !== null &&
+              hasValidCreatedAtMs &&
+              parsedCreatedAtMs > lastSavedEnvCreatedAtMsRef.current;
+
+            if (hasValidCreatedAtMs) {
+              lastSavedEnvCreatedAtMsRef.current =
+                lastSavedEnvCreatedAtMsRef.current === null
+                  ? parsedCreatedAtMs
+                  : Math.max(lastSavedEnvCreatedAtMsRef.current, parsedCreatedAtMs);
+            } else if (lastSavedEnvCreatedAtMsRef.current === null) {
+              lastSavedEnvCreatedAtMsRef.current = 0;
+            }
+
+            if (hasNewSavedRow) {
+              resetLiveSunlightAfterSave(latestSunlightStateRef.current > 0);
+            }
+
             const hasLiveCardStream =
               liveTelemetryDeviceIdRef.current === res.activeDeviceId;
 
@@ -623,12 +695,14 @@ export default function DashboardPage() {
       } catch (err) {
         console.error('Dashboard fetch error:', err);
       } finally {
-        setLoadingDb(false);
-        setIsSwitchingMetric(false);
-        isFetchingRef.current = false;
+        if (requestId === chartRequestIdRef.current) {
+          setLoadingDb(false);
+          setIsSwitchingMetric(false);
+          isFetchingRef.current = false;
+        }
       }
     },
-    [metricFilter]
+    [metricFilter, selectedDate, resetLiveSunlightAfterSave]
   );
 
   const handleSelectMetric = (nextMetric: MetricKey) => {
@@ -637,6 +711,17 @@ export default function DashboardPage() {
       setIsSwitchingMetric(true);
     }
     setMetricFilter(nextMetric);
+  };
+
+  const handleDateChange = (nextDate: string) => {
+    const latestToday = formatDateInputLocal(new Date());
+    setTodayDateStr(latestToday);
+    const resolvedDate = !nextDate || nextDate > latestToday ? latestToday : nextDate;
+    if (resolvedDate === selectedDate) return;
+    if (hasConnectedDevice) {
+      setIsSwitchingMetric(true);
+    }
+    setSelectedDate(resolvedDate);
   };
 
   // Subscribe to Realtime Presence & Broadcast for live ESP32 device discovery + live 4 cards
@@ -741,31 +826,49 @@ export default function DashboardPage() {
         if (payload.deviceId !== currentActiveId) return;
 
         liveTelemetryDeviceIdRef.current = currentActiveId;
+
+        const prevSunlight = latestSunlightStateRef.current;
+        const nextSunlight =
+          typeof payload.sunlight === 'number' ? payload.sunlight : prevSunlight;
+        const wasExposed = prevSunlight > 0 || sunlightExposureStartMsRef.current !== null;
+        const isNowExposed = nextSunlight > 0;
+        latestSunlightStateRef.current = nextSunlight;
+
+        if (isNowExposed) {
+          if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration > 0) {
+            const incomingSec = Math.floor(payload.sunlight_duration);
+            sunlightExposureStartMsRef.current = Date.now() - incomingSec * 1000;
+            liveSunlightSecondsRef.current = incomingSec;
+            setLiveSunlightSeconds(incomingSec);
+          } else if (!wasExposed) {
+            sunlightExposureStartMsRef.current =
+              Date.now() - liveSunlightSecondsRef.current * 1000;
+          }
+        } else {
+          // Pause and keep displaying accumulated seconds on shade; reset only after DB save
+          if (sunlightExposureStartMsRef.current !== null) {
+            const elapsedSec = Math.max(
+              0,
+              Math.floor((Date.now() - sunlightExposureStartMsRef.current) / 1000)
+            );
+            const preservedSec = Math.max(liveSunlightSecondsRef.current, elapsedSec);
+            liveSunlightSecondsRef.current = preservedSec;
+            setLiveSunlightSeconds(preservedSec);
+            sunlightExposureStartMsRef.current = null;
+          }
+          if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration > 0) {
+            const incomingSec = Math.floor(payload.sunlight_duration);
+            liveSunlightSecondsRef.current = incomingSec;
+            setLiveSunlightSeconds(incomingSec);
+          }
+        }
+
         setLatestStats((prev) => {
           const nextTemp =
             typeof payload.temperature === 'number' ? payload.temperature : prev.temperature;
           const nextSoil = typeof payload.soil === 'number' ? payload.soil : prev.soil;
           const nextWater =
             typeof payload.water_lvl === 'number' ? payload.water_lvl : prev.water_lvl;
-          const nextSunlight =
-            typeof payload.sunlight === 'number' ? payload.sunlight : prev.sunlight;
-
-          const wasExposed = prev.sunlight > 0 || sunlightExposureStartMsRef.current !== null;
-          const isNowExposed = nextSunlight > 0;
-
-          if (isNowExposed) {
-            if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration >= 0) {
-              sunlightExposureStartMsRef.current = Date.now() - payload.sunlight_duration * 1000;
-              setLiveSunlightSeconds(Math.floor(payload.sunlight_duration));
-            } else if (!wasExposed) {
-              sunlightExposureStartMsRef.current = Date.now();
-              setLiveSunlightSeconds(0);
-            }
-          } else if (wasExposed) {
-            // Reset live UI counter on shade; ESP32 persists the accumulated total at the 5-min upload
-            sunlightExposureStartMsRef.current = null;
-            setLiveSunlightSeconds(0);
-          }
 
           return {
             ...prev,
@@ -782,7 +885,18 @@ export default function DashboardPage() {
         (payload) => {
           const insertedDeviceId = String((payload.new as any)?.device_id || '').trim();
           if (!insertedDeviceId || insertedDeviceId !== activeDeviceIdRef.current) return;
-          if (!isLivePausedRef.current) {
+          const insertedCreatedAt = (payload.new as any)?.created_at ?? null;
+          const insertedMs = insertedCreatedAt ? Date.parse(String(insertedCreatedAt)) : NaN;
+          if (Number.isFinite(insertedMs)) {
+            lastSavedEnvCreatedAtMsRef.current =
+              lastSavedEnvCreatedAtMsRef.current === null
+                ? insertedMs
+                : Math.max(lastSavedEnvCreatedAtMsRef.current, insertedMs);
+          }
+          // Reset accumulated sunlight counter after saving to the database
+          resetLiveSunlightAfterSave(latestSunlightStateRef.current > 0);
+          const latestToday = formatDateInputLocal(new Date());
+          if (!isLivePausedRef.current && selectedDateRef.current === latestToday) {
             loadData(true);
           }
         }
@@ -795,7 +909,7 @@ export default function DashboardPage() {
       window.clearInterval(pruneTimer);
       browserSupabase.removeChannel(channel);
     };
-  }, [loadData]);
+  }, [loadData, resetLiveSunlightAfterSave]);
 
   const scanLocalWiFiManagerPortal = useCallback(async (preserveSelection = false) => {
     const scanEpoch = connectionEpochRef.current;
@@ -910,6 +1024,8 @@ export default function DashboardPage() {
     connectionEpochRef.current += 1;
     liveTelemetryDeviceIdRef.current = null;
     sunlightExposureStartMsRef.current = null;
+    liveSunlightSecondsRef.current = 0;
+    lastSavedEnvCreatedAtMsRef.current = null;
     setLiveSunlightSeconds(0);
     setIsLinkingDevice(true);
     setConnectFeedback(null);
@@ -957,6 +1073,8 @@ export default function DashboardPage() {
     connectionEpochRef.current += 1;
     liveTelemetryDeviceIdRef.current = null;
     sunlightExposureStartMsRef.current = null;
+    liveSunlightSecondsRef.current = 0;
+    lastSavedEnvCreatedAtMsRef.current = null;
     setLiveSunlightSeconds(0);
     setIsLinkingDevice(true);
     setConnectFeedback(null);
@@ -1002,6 +1120,8 @@ export default function DashboardPage() {
       connectionEpochRef.current += 1;
       liveTelemetryDeviceIdRef.current = null;
       sunlightExposureStartMsRef.current = null;
+      liveSunlightSecondsRef.current = 0;
+      lastSavedEnvCreatedAtMsRef.current = null;
       setLiveSunlightSeconds(0);
       setIsLinkingDevice(true);
 
@@ -1385,7 +1505,7 @@ export default function DashboardPage() {
   <div class="header">
     <div>
       <div class="brand">Sproutly Nursery Report</div>
-      <div class="subtitle">Plant: <strong>${escapeHtml(nurseryName)}</strong> · Device: <strong>${escapeHtml(activeDeviceName || activeDeviceId || '')}</strong> (${escapeHtml(activeDeviceId || '')})</div>
+      <div class="subtitle">Plant: <strong>${escapeHtml(nurseryName)}</strong></div>
     </div>
     <div class="meta">
       <div><strong>Period:</strong> ${escapeHtml(rangeLabel)}</div>
@@ -1437,6 +1557,8 @@ export default function DashboardPage() {
       connectionEpochRef.current += 1;
       liveTelemetryDeviceIdRef.current = null;
       sunlightExposureStartMsRef.current = null;
+      liveSunlightSecondsRef.current = 0;
+      lastSavedEnvCreatedAtMsRef.current = null;
       setLiveSunlightSeconds(0);
       clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
@@ -1514,16 +1636,17 @@ export default function DashboardPage() {
 
   useEffect(() => {
     setIsMounted(true);
-    loadData();
+    loadData(true);
 
-    if (isLivePaused) return;
+    if (isLivePaused || !isViewingToday) return;
 
     const intervalId = setInterval(() => {
+      setTodayDateStr(formatDateInputLocal(new Date()));
       loadData();
     }, 300000);
 
     return () => clearInterval(intervalId);
-  }, [loadData, isLivePaused]);
+  }, [loadData, isLivePaused, isViewingToday]);
 
   const startEditing = () => {
     if (!hasConnectedDevice) return;
@@ -1596,6 +1719,17 @@ export default function DashboardPage() {
     []
   );
 
+  const selectedDateLabel = useMemo(() => {
+    const parsed = new Date(`${selectedDate}T00:00:00`);
+    if (Number.isNaN(parsed.getTime())) return selectedDate;
+    const formatted = parsed.toLocaleDateString([], {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+    return isViewingToday ? `Today (${formatted})` : formatted;
+  }, [selectedDate, isViewingToday]);
+
   const filteredChartData = useMemo(() => {
     const normalized = chartHistory
       .map((item) => {
@@ -1611,12 +1745,41 @@ export default function DashboardPage() {
       })
       .filter(Boolean);
 
-    const sliced = sampleWindow === 'ALL' ? normalized : normalized.slice(-Number(sampleWindow));
+    const minuteBuckets = new Set<string>();
+    let hasSubMinuteReadings = false;
+    for (const item of normalized) {
+      if (item.created_at) {
+        const d = new Date(item.created_at);
+        if (!Number.isNaN(d.getTime())) {
+          const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()} ${d.getHours()}:${d.getMinutes()}`;
+          if (minuteBuckets.has(key)) {
+            hasSubMinuteReadings = true;
+            break;
+          }
+          minuteBuckets.add(key);
+        }
+      }
+    }
 
-    if (metricFilter !== 'Sunlight') return sliced;
+    const localized = normalized.map((item: any) => {
+      if (!item.created_at) return item;
+      const d = new Date(item.created_at);
+      if (Number.isNaN(d.getTime())) return item;
+      return {
+        ...item,
+        date: d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }),
+        time: d.toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          ...(hasSubMinuteReadings ? { second: '2-digit' } : {}),
+        }),
+      };
+    });
 
-    return sliced.map((point: any, idx: number) => {
-      const nextPoint = sliced[idx + 1];
+    if (metricFilter !== 'Sunlight') return localized;
+
+    return localized.map((point: any, idx: number) => {
+      const nextPoint = localized[idx + 1];
       if (!nextPoint) {
         return {
           ...point,
@@ -1643,7 +1806,7 @@ export default function DashboardPage() {
         isLatestReading: false,
       };
     });
-  }, [chartHistory, metricFilter, sampleWindow]);
+  }, [chartHistory, metricFilter]);
 
   const displayedChartData = isDisconnected ? disconnectedPlaceholderChartData : filteredChartData;
 
@@ -1727,7 +1890,7 @@ export default function DashboardPage() {
     !isMounted || loadingDb
       ? '...'
       : effectiveReadingStyle === 'Statistical'
-      ? isDisconnected || !isSunExposed
+      ? isDisconnected
         ? '0s'
         : formatLiveExposureDuration(liveSunlightSeconds)
       : getDescriptiveSunlight(latestStats.sunlight);
@@ -1766,6 +1929,7 @@ export default function DashboardPage() {
   const renderCustomTooltip = ({ active, payload, label }: any) => {
     if (isDisconnected || !active || !payload || !payload.length) return null;
     const rawVal = Number(payload[0].value);
+    const payloadDate = payload[0]?.payload?.date;
     const isSunlightMetric = metricFilter === 'Sunlight';
     const isExposed = isSunlightMetric && rawVal > 0;
 
@@ -1779,7 +1943,9 @@ export default function DashboardPage() {
 
     return (
       <div className="bg-white/95 backdrop-blur-sm border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-lg text-xs space-y-1">
-        <p className="text-gray-400 font-medium">{label}</p>
+        <p className="text-gray-400 font-medium">
+          {payloadDate ? `${payloadDate}, ${label}` : label}
+        </p>
         <div className="flex items-center space-x-2">
           <span
             className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -2974,6 +3140,11 @@ export default function DashboardPage() {
                   <span className="w-1.5 h-1.5 rounded-full bg-gray-400" />
                   <span>No Device</span>
                 </span>
+              ) : !isViewingToday ? (
+                <span className="inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border bg-sky-50 border-sky-200 text-sky-700">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-500" />
+                  <span>Historical</span>
+                </span>
               ) : (
                 <button
                   type="button"
@@ -3009,7 +3180,8 @@ export default function DashboardPage() {
                 <>
                   Showing {filteredChartData.length} reading
                   {filteredChartData.length === 1 ? '' : 's'} for{' '}
-                  <span className="font-semibold text-gray-700">{metricFilter}</span>
+                  <span className="font-semibold text-gray-700">{metricFilter}</span> ·{' '}
+                  <span className="font-semibold text-gray-700">{selectedDateLabel}</span>
                   {activeDeviceId ? ` · Device: ${activeDeviceId}` : ''}
                   {latestReadingLabel ? ` · Latest reading: ${latestReadingLabel}` : ''}
                 </>
@@ -3049,29 +3221,30 @@ export default function DashboardPage() {
 
             <div
               role="group"
-              aria-label="Sample window filter"
-              className="inline-flex bg-gray-100/90 p-1 rounded-xl gap-1"
+              aria-label="Date filter"
+              className="inline-flex items-center gap-1.5 bg-gray-100/90 p-1 rounded-xl"
             >
-              {(
-                [
-                  { label: 'Last 10', value: '10' },
-                  { label: 'Last 20', value: '20' },
-                  { label: 'All', value: 'ALL' },
-                ] as { label: string; value: SampleWindow }[]
-              ).map((option) => (
+              <label htmlFor="chart-date-filter" className="sr-only">
+                Select date
+              </label>
+              <input
+                id="chart-date-filter"
+                type="date"
+                value={selectedDate}
+                max={todayDateStr}
+                disabled={isDisconnected}
+                onChange={(e) => handleDateChange(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-gray-800 border border-gray-200/80 shadow-xs focus:outline-none focus:border-[#1da055] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+              />
+              {!isDisconnected && !isViewingToday && (
                 <button
-                  key={option.value}
                   type="button"
-                  onClick={() => setSampleWindow(option.value)}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                    sampleWindow === option.value
-                      ? 'bg-white text-gray-900 shadow-sm'
-                      : 'text-gray-500 hover:text-gray-900'
-                  }`}
+                  onClick={() => handleDateChange(todayDateStr)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#1da055] hover:bg-emerald-50 border border-emerald-200/80 transition-colors cursor-pointer"
                 >
-                  {option.label}
+                  Today
                 </button>
-              ))}
+              )}
             </div>
           </div>
         </div>
@@ -3127,19 +3300,19 @@ export default function DashboardPage() {
                 <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      Window Low
+                      Day Low
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      Window Avg
+                      Day Avg
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
                   <div className="bg-gray-50/80 border border-gray-200/70 rounded-xl px-3.5 py-2.5">
                     <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                      Window Peak
+                      Day Peak
                     </span>
                     <span className="text-sm sm:text-base font-bold text-gray-500">--</span>
                   </div>
@@ -3234,7 +3407,7 @@ export default function DashboardPage() {
               <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Window Low
+                    Day Low
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.min}
@@ -3243,7 +3416,7 @@ export default function DashboardPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Window Avg
+                    Day Avg
                   </span>
                   <span className="text-sm sm:text-base font-bold" style={{ color: graphColor }}>
                     {chartSummary.avg}
@@ -3252,7 +3425,7 @@ export default function DashboardPage() {
                 </div>
                 <div className="bg-gray-50/80 border border-gray-100 rounded-xl px-3.5 py-2.5">
                   <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider block">
-                    Window Peak
+                    Day Peak
                   </span>
                   <span className="text-sm sm:text-base font-bold text-gray-800">
                     {chartSummary.max}
@@ -3271,7 +3444,7 @@ export default function DashboardPage() {
             </span>
           ) : displayedChartData.length === 0 ? (
             <span className="text-gray-400 text-sm font-medium">
-              No {metricFilter.toLowerCase()} readings logged yet for {activeDeviceId}.
+              No {metricFilter.toLowerCase()} readings logged on {selectedDateLabel}.
             </span>
           ) : (
             <>

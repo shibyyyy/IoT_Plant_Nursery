@@ -18,6 +18,7 @@ import {
 const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const ACTIVITY_PING_THROTTLE_MS = 30 * 1000;
 const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
+const BATTERY_STALE_TIMEOUT_MS = 15 * 1000;
 
 interface NotificationItem {
   NotifID: number;
@@ -67,10 +68,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     percent: number;
     isCharging: boolean;
     hasReading: boolean;
+    updatedAt: number;
   }>({
     percent: 0,
     isCharging: false,
     hasReading: false,
+    updatedAt: 0,
   });
 
   const [unreadCount, setUnreadCount] = useState<number>(0);
@@ -87,40 +90,106 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     connectedDeviceIdRef.current = connectedDeviceId;
     if (!connectedDeviceId) {
-      setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
+      setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
     }
   }, [connectedDeviceId]);
 
-  // Subscribe to real-time 'battery-live' broadcasts across every dashboard panel
+  // Subscribe to real-time 'battery-live' broadcasts across every dashboard panel with auto-recovery
   useEffect(() => {
-    const channel = supabaseClient.channel(REALTIME_DISCOVERY_CHANNEL);
+    let activeChannel: ReturnType<typeof supabaseClient.channel> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let isDisposed = false;
 
-    channel
-      .on('broadcast', { event: 'battery-live' }, ({ payload }) => {
-        if (!payload) return;
-        const incomingId = String(payload.deviceId || '').trim();
-        const currentId = connectedDeviceIdRef.current;
+    const initialCookieId = readClientConnectedDeviceId();
+    if (initialCookieId && !connectedDeviceIdRef.current) {
+      connectedDeviceIdRef.current = initialCookieId;
+      setConnectedDeviceId(initialCookieId);
+    }
 
-        if (!currentId || incomingId === currentId) {
-          const pct = Math.min(Math.max(Math.round(Number(payload.battery ?? 0)), 0), 100);
-          const isCharging =
-            typeof payload.isCharging === 'boolean'
-              ? payload.isCharging
-              : typeof payload.charging === 'boolean'
-              ? payload.charging
-              : false;
+    const subscribeToBatteryChannel = () => {
+      if (isDisposed) return;
 
-          setLiveBattery({
-            percent: Number.isFinite(pct) ? pct : 0,
-            isCharging,
-            hasReading: true,
-          });
+      if (activeChannel) {
+        supabaseClient.removeChannel(activeChannel);
+        activeChannel = null;
+      }
+
+      const channel = supabaseClient.channel(REALTIME_DISCOVERY_CHANNEL, {
+        config: {
+          broadcast: { ack: false, self: false },
+        },
+      });
+
+      channel
+        .on('broadcast', { event: 'battery-live' }, ({ payload }) => {
+          if (!payload) return;
+          const incomingId = String(payload.deviceId || '').trim();
+          const currentId = connectedDeviceIdRef.current || readClientConnectedDeviceId();
+
+          if (!currentId || incomingId === currentId) {
+            if (!connectedDeviceIdRef.current && currentId) {
+              connectedDeviceIdRef.current = currentId;
+              setConnectedDeviceId(currentId);
+            }
+
+            const pct = Math.min(Math.max(Math.round(Number(payload.battery ?? 0)), 0), 100);
+            const rawCharging = payload.isCharging ?? payload.charging;
+            const isCharging =
+              typeof rawCharging === 'boolean'
+                ? rawCharging
+                : rawCharging === 'true' || rawCharging === 1;
+
+            setLiveBattery({
+              percent: Number.isFinite(pct) ? pct : 0,
+              isCharging,
+              hasReading: true,
+              updatedAt: Date.now(),
+            });
+          }
+        })
+        .subscribe((status) => {
+          if (isDisposed) return;
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              subscribeToBatteryChannel();
+            }, 3000);
+          }
+        });
+
+      activeChannel = channel;
+    };
+
+    subscribeToBatteryChannel();
+
+    const handleResumeConnection = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      subscribeToBatteryChannel();
+    };
+
+    // Clear stale charging state if the ESP32 goes offline and stops broadcasting
+    const staleCheckInterval = setInterval(() => {
+      setLiveBattery((prev) => {
+        if (!prev.hasReading || !prev.isCharging) return prev;
+        if (Date.now() - prev.updatedAt > BATTERY_STALE_TIMEOUT_MS) {
+          return { ...prev, isCharging: false };
         }
-      })
-      .subscribe();
+        return prev;
+      });
+    }, 5000);
+
+    window.addEventListener('online', handleResumeConnection);
+    document.addEventListener('visibilitychange', handleResumeConnection);
 
     return () => {
-      supabaseClient.removeChannel(channel);
+      isDisposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(staleCheckInterval);
+      window.removeEventListener('online', handleResumeConnection);
+      document.removeEventListener('visibilitychange', handleResumeConnection);
+      if (activeChannel) {
+        supabaseClient.removeChannel(activeChannel);
+      }
     };
   }, []);
 
@@ -150,7 +219,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       const nextId = customEvent.detail?.deviceId?.trim() || null;
       setConnectedDeviceId(nextId);
       if (!nextId) {
-        setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
+        setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
       }
     };
 
@@ -173,7 +242,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
       setConnectedDeviceId(null);
-      setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
+      setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
     };
 
     const triggerExpiredSession = () => {
@@ -391,7 +460,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const navItems = isAdmin ? [...baseNavItems, ...adminNavItems] : baseNavItems;
 
   const clampedBattery = Math.min(Math.max(liveBattery.percent, 0), 100);
-  const isBatteryCharging = Boolean(connectedDeviceId && liveBattery.hasReading && liveBattery.isCharging);
+  const isBatteryCharging = Boolean(
+    connectedDeviceId && liveBattery.hasReading && liveBattery.isCharging
+  );
   const batteryBarWidth = Number(((clampedBattery / 100) * 20).toFixed(2));
   const batteryFillColor = !liveBattery.hasReading
     ? '#9ca3af'
@@ -609,7 +680,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 isLoggingOutRef.current = true;
                 clearClientConnectedDeviceCookie();
                 setConnectedDeviceId(null);
-                setLiveBattery({ percent: 0, isCharging: false, hasReading: false });
+                setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
                 disconnectEsp32DeviceAction().catch(() => {});
               }}
             >
@@ -663,22 +734,23 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </div>
 
             <div className="flex items-center space-x-2 sm:space-x-3">
-              {/* Real-Time Battery Percentage & Charging Indicator */}
+              {/* Real-Time Battery Percentage & Dynamic Charging / Stationary Indicator */}
               <div
+                aria-live="polite"
                 title={
                   !connectedDeviceId
                     ? 'No ESP32 device connected'
                     : liveBattery.hasReading
                     ? isBatteryCharging
                       ? `Battery: ${clampedBattery}% (Charging)`
-                      : `Battery: ${clampedBattery}%`
+                      : `Battery: ${clampedBattery}% (Stationary)`
                     : 'Waiting for live battery reading...'
                 }
-                className={`inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl border shadow-inner shrink-0 transition-all ${
+                className={`inline-flex items-center space-x-1.5 sm:space-x-2 px-2.5 sm:px-3 py-1.5 rounded-xl border shadow-inner shrink-0 transition-colors duration-300 ${
                   !connectedDeviceId
                     ? 'bg-gray-100 border-gray-200/60 grayscale opacity-60'
                     : isBatteryCharging
-                    ? 'bg-emerald-50/90 border-emerald-300/80'
+                    ? 'bg-emerald-50 border-emerald-300 ring-2 ring-emerald-400/25'
                     : 'bg-gray-100 border-gray-200/60'
                 }`}
               >
@@ -687,6 +759,18 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   viewBox="0 0 32 16"
                   className="w-6 h-3.5 sm:w-7 sm:h-4 shrink-0"
                 >
+                  <defs>
+                    <clipPath id="sproutly-battery-clip">
+                      <rect
+                        x="3"
+                        y="4"
+                        width={connectedDeviceId ? batteryBarWidth : 0}
+                        height="8"
+                        rx="1.5"
+                      />
+                    </clipPath>
+                  </defs>
+
                   <rect
                     x="1"
                     y="2"
@@ -712,26 +796,48 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     height="8"
                     rx="1.5"
                     fill={connectedDeviceId ? batteryFillColor : '#9ca3af'}
-                    className={`transition-all duration-500 ease-out ${
-                      isBatteryCharging ? 'animate-pulse' : ''
-                    }`}
+                    className="transition-[width,fill] duration-500 ease-out"
                   />
+
+                  {/* Dynamic charging sweep + bolt ONLY while actively charging */}
                   {isBatteryCharging && (
-                    <polygon
-                      points="14.2,2.8 9.8,8.5 13.0,8.5 11.8,13.2 16.2,7.5 13.0,7.5"
-                      fill="#facc15"
-                      stroke="#1f2937"
-                      strokeWidth="0.9"
-                      strokeLinejoin="round"
-                    />
+                    <>
+                      <g clipPath="url(#sproutly-battery-clip)">
+                        <rect x="-4" y="4" width="7" height="8" fill="#86efac" opacity="0.75">
+                          <animate
+                            attributeName="x"
+                            from="-4"
+                            to="23"
+                            dur="1.3s"
+                            repeatCount="indefinite"
+                          />
+                        </rect>
+                      </g>
+                      <polygon
+                        points="14.2,2.8 9.8,8.5 13.0,8.5 11.8,13.2 16.2,7.5 13.0,7.5"
+                        fill="#facc15"
+                        stroke="#1f2937"
+                        strokeWidth="0.9"
+                        strokeLinejoin="round"
+                        className="animate-pulse"
+                      />
+                    </>
                   )}
                 </svg>
+
                 <span
                   className="text-xs font-extrabold tabular-nums"
                   style={{ color: connectedDeviceId ? batteryFillColor : '#6b7280' }}
                 >
                   {connectedDeviceId ? clampedBattery : 0}%
                 </span>
+
+                {isBatteryCharging && (
+                  <span className="inline-flex items-center space-x-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-600 text-white">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-ping" />
+                    <span>Charging</span>
+                  </span>
+                )}
               </div>
 
               <div className="relative flex items-center space-x-2 sm:space-x-3" ref={notificationRef}>
