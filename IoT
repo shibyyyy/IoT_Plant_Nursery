@@ -44,13 +44,13 @@ const int PIN_PUMP_RELAY      = 26;
 const bool PUMP_RELAY_ACTIVE_HIGH = false;
 
 // ===================== AUTOMATION THRESHOLDS =====================
-const int ALERT_WATER_MIN_PCT   = 30;
+const int ALERT_WATER_MIN_PCT   = 40;
 const int ALERT_BATTERY_MIN_PCT = 20;
 
 const int           AUTO_PUMP_MOISTURE_MAX_PCT = 30;      // Turn ON when soil moisture <= 30%
 const int           AUTO_PUMP_WATER_MIN_PCT    = 40;      // Block/stop auto pump when water level < 40%
 const int           MANUAL_PUMP_WATER_MIN_PCT  = 40;      // Block/stop manual pump when water level < 40%
-const unsigned long AUTO_PUMP_MAX_RUN_MS       = 30000UL; // Max continuous auto run per cycle (safety)
+const unsigned long AUTO_PUMP_MAX_RUN_MS       = 2000UL; // Max continuous auto run per cycle (safety)
 const unsigned long AUTO_PUMP_COOLDOWN_MS      = 10000UL; // Cooldown before re-triggering if still <= 30%
 
 const float SERVO_TEMP_TRIGGER_C   = 28.1;
@@ -91,8 +91,8 @@ const float BATTERY_MAX_V           = 8.40;
 const int SOIL_DRY_ADC = 3200;
 const int SOIL_WET_ADC = 1400;
 
-const int WATER_EMPTY_ADC = 500;
-const int WATER_FULL_ADC  = 2600;
+const int WATER_EMPTY_ADC = 0;
+const int WATER_FULL_ADC  = 1300;
 
 // Separate state structs for battery display (GPIO 34) and charging indicator (GPIO 23)
 struct BatteryStatus {
