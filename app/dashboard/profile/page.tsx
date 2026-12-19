@@ -17,6 +17,16 @@ import {
   logoutAction,
 } from './actions';
 
+const OTP_EXPIRY_SECONDS = 60;
+const OTP_RESEND_COOLDOWN_SECONDS = 30;
+
+const formatCountdown = (totalSeconds: number) => {
+  const safe = Math.max(0, totalSeconds);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+};
+
 export default function ProfileSettingsPage() {
   const [email, setEmail] = useState('Loading...');
   const [username, setUsername] = useState('Loading...');
@@ -62,6 +72,10 @@ export default function ProfileSettingsPage() {
   const [emailVerificationCode, setEmailVerificationCode] = useState('');
   const [emailVerifyError, setEmailVerifyError] = useState<string | null>(null);
   const [emailVerifySuccess, setEmailVerifySuccess] = useState<string | null>(null);
+  const [emailCodeExpiresAt, setEmailCodeExpiresAt] = useState<number | null>(null);
+  const [emailResendAvailableAt, setEmailResendAvailableAt] = useState<number | null>(null);
+  const [emailExpirySeconds, setEmailExpirySeconds] = useState(0);
+  const [emailResendSeconds, setEmailResendSeconds] = useState(0);
 
   // Multi-step password change modal states
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
@@ -71,11 +85,51 @@ export default function ProfileSettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isSubmittingModal, setIsSubmittingModal] = useState(false);
+  const [passwordCodeExpiresAt, setPasswordCodeExpiresAt] = useState<number | null>(null);
+  const [passwordResendAvailableAt, setPasswordResendAvailableAt] = useState<number | null>(null);
+  const [passwordExpirySeconds, setPasswordExpirySeconds] = useState(0);
+  const [passwordResendSeconds, setPasswordResendSeconds] = useState(0);
 
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const startEmailOtpTimers = (
+    expiresInSeconds = OTP_EXPIRY_SECONDS,
+    cooldownSeconds = OTP_RESEND_COOLDOWN_SECONDS
+  ) => {
+    const now = Date.now();
+    setEmailCodeExpiresAt(now + expiresInSeconds * 1000);
+    setEmailResendAvailableAt(now + cooldownSeconds * 1000);
+    setEmailExpirySeconds(expiresInSeconds);
+    setEmailResendSeconds(cooldownSeconds);
+  };
+
+  const clearEmailOtpTimers = () => {
+    setEmailCodeExpiresAt(null);
+    setEmailResendAvailableAt(null);
+    setEmailExpirySeconds(0);
+    setEmailResendSeconds(0);
+  };
+
+  const startPasswordOtpTimers = (
+    expiresInSeconds = OTP_EXPIRY_SECONDS,
+    cooldownSeconds = OTP_RESEND_COOLDOWN_SECONDS
+  ) => {
+    const now = Date.now();
+    setPasswordCodeExpiresAt(now + expiresInSeconds * 1000);
+    setPasswordResendAvailableAt(now + cooldownSeconds * 1000);
+    setPasswordExpirySeconds(expiresInSeconds);
+    setPasswordResendSeconds(cooldownSeconds);
+  };
+
+  const clearPasswordOtpTimers = () => {
+    setPasswordCodeExpiresAt(null);
+    setPasswordResendAvailableAt(null);
+    setPasswordExpirySeconds(0);
+    setPasswordResendSeconds(0);
+  };
 
   const openFeedbackModal = (
     type: 'success' | 'error',
@@ -116,6 +170,60 @@ export default function ProfileSettingsPage() {
       if (emailDebounceRef.current) clearTimeout(emailDebounceRef.current);
     };
   }, []);
+
+  // Tick Email Change OTP expiry (60s) and resend cooldown (30s) using target timestamps
+  useEffect(() => {
+    if (!isEmailVerifyModalOpen || (!emailCodeExpiresAt && !emailResendAvailableAt)) return;
+
+    const updateTimers = () => {
+      const now = Date.now();
+      const nextExpiry = emailCodeExpiresAt
+        ? Math.max(0, Math.ceil((emailCodeExpiresAt - now) / 1000))
+        : 0;
+      const nextResend = emailResendAvailableAt
+        ? Math.max(0, Math.ceil((emailResendAvailableAt - now) / 1000))
+        : 0;
+      setEmailExpirySeconds(nextExpiry);
+      setEmailResendSeconds(nextResend);
+      return nextExpiry > 0 || nextResend > 0;
+    };
+
+    if (!updateTimers()) return;
+    const interval = setInterval(() => {
+      if (!updateTimers()) {
+        clearInterval(interval);
+      }
+    }, 500);
+
+    return () => clearInterval(interval);
+  }, [isEmailVerifyModalOpen, emailCodeExpiresAt, emailResendAvailableAt]);
+
+  // Tick Password Change OTP expiry (60s) and resend cooldown (30s) using target timestamps
+  useEffect(() => {
+    if (!isPasswordModalOpen || (!passwordCodeExpiresAt && !passwordResendAvailableAt)) return;
+
+    const updateTimers = () => {
+      const now = Date.now();
+      const nextExpiry = passwordCodeExpiresAt
+        ? Math.max(0, Math.ceil((passwordCodeExpiresAt - now) / 1000))
+        : 0;
+      const nextResend = passwordResendAvailableAt
+        ? Math.max(0, Math.ceil((passwordResendAvailableAt - now) / 1000))
+        : 0;
+      setPasswordExpirySeconds(nextExpiry);
+      setPasswordResendSeconds(nextResend);
+      return nextExpiry > 0 || nextResend > 0;
+    };
+
+    if (!updateTimers()) return;
+    const interval = setInterval(() => {
+      if (!updateTimers()) {
+        clearInterval(interval);
+      }
+    }, 500);
+
+    return () => clearInterval(interval);
+  }, [isPasswordModalOpen, passwordCodeExpiresAt, passwordResendAvailableAt]);
 
   // Allow closing custom feedback / confirmation modals with Escape
   useEffect(() => {
@@ -283,6 +391,7 @@ export default function ProfileSettingsPage() {
       }
 
       setEmailVerificationCode('');
+      startEmailOtpTimers(res.expiresInSeconds, res.cooldownSeconds);
       setEmailVerifySuccess(`Verification code sent to ${email}.`);
       setIsEmailVerifyModalOpen(true);
       return;
@@ -308,6 +417,8 @@ export default function ProfileSettingsPage() {
   };
 
   const handleResendEmailChangeCode = async () => {
+    if (emailResendSeconds > 0 || isSavingProfile) return;
+
     setIsSavingProfile(true);
     setEmailVerifyError(null);
     setEmailVerifySuccess(null);
@@ -319,9 +430,14 @@ export default function ProfileSettingsPage() {
     setIsSavingProfile(false);
 
     if (res.error) {
+      if (res.retryAfterSeconds) {
+        setEmailResendAvailableAt(Date.now() + res.retryAfterSeconds * 1000);
+        setEmailResendSeconds(res.retryAfterSeconds);
+      }
       setEmailVerifyError(res.error);
     } else {
       setEmailVerificationCode('');
+      startEmailOtpTimers(res.expiresInSeconds, res.cooldownSeconds);
       setEmailVerifySuccess(`A new verification code was sent to ${email}.`);
     }
   };
@@ -330,6 +446,11 @@ export default function ProfileSettingsPage() {
     e.preventDefault();
     setEmailVerifyError(null);
     setEmailVerifySuccess(null);
+
+    if (emailExpirySeconds <= 0) {
+      setEmailVerifyError('Verification code has expired. Please request a new one.');
+      return;
+    }
 
     setIsSavingProfile(true);
     const result = await verifyEmailChangeAction(
@@ -353,6 +474,7 @@ export default function ProfileSettingsPage() {
       setEmailVerificationCode('');
       setEmailVerifyError(null);
       setEmailVerifySuccess(null);
+      clearEmailOtpTimers();
 
       openFeedbackModal(
         'success',
@@ -370,6 +492,7 @@ export default function ProfileSettingsPage() {
     setEmailVerificationCode('');
     setEmailVerifyError(null);
     setEmailVerifySuccess(null);
+    clearEmailOtpTimers();
   };
 
   const compressAvatarImage = (file: File, maxSize = 400, quality = 0.85): Promise<string> => {
@@ -479,6 +602,7 @@ export default function ProfileSettingsPage() {
     setConfirmPassword('');
     setPasswordError(null);
     setPasswordSuccess(null);
+    clearPasswordOtpTimers();
     setIsPasswordModalOpen(true);
   };
 
@@ -492,9 +616,12 @@ export default function ProfileSettingsPage() {
     setConfirmPassword('');
     setPasswordError(null);
     setPasswordSuccess(null);
+    clearPasswordOtpTimers();
   };
 
   const requestPasswordVerificationCode = async (isResend = false) => {
+    if (isSubmittingModal || passwordResendSeconds > 0) return;
+
     setPasswordError(null);
     setPasswordSuccess(null);
 
@@ -508,11 +635,17 @@ export default function ProfileSettingsPage() {
     setIsSubmittingModal(false);
 
     if (result.error) {
+      if (result.retryAfterSeconds) {
+        setPasswordResendAvailableAt(Date.now() + result.retryAfterSeconds * 1000);
+        setPasswordResendSeconds(result.retryAfterSeconds);
+      }
       setPasswordError(result.error);
     } else if (isResend) {
       setVerificationCode('');
+      startPasswordOtpTimers(result.expiresInSeconds, result.cooldownSeconds);
       setPasswordSuccess('A new verification code was sent! Check your inbox.');
     } else {
+      startPasswordOtpTimers(result.expiresInSeconds, result.cooldownSeconds);
       setPasswordSuccess('Verification code sent! Check your inbox.');
       setPasswordStep('verify');
     }
@@ -532,6 +665,11 @@ export default function ProfileSettingsPage() {
     setPasswordError(null);
     setPasswordSuccess(null);
 
+    if (passwordExpirySeconds <= 0) {
+      setPasswordError('Verification code has expired. Please request a new one.');
+      return;
+    }
+
     setIsSubmittingModal(true);
     const result = await verifyPasswordCodeAction(verificationCode);
     setIsSubmittingModal(false);
@@ -548,6 +686,11 @@ export default function ProfileSettingsPage() {
     e.preventDefault();
     setPasswordError(null);
     setPasswordSuccess(null);
+
+    if (passwordExpirySeconds <= 0) {
+      setPasswordError('Verification session expired. Please request a new code.');
+      return;
+    }
 
     if (newPassword !== confirmPassword) {
       setPasswordError("New passwords don't match!");
@@ -962,7 +1105,7 @@ export default function ProfileSettingsPage() {
                 {emailVerifyError}
               </div>
             )}
-            {emailVerifySuccess && (
+            {emailVerifySuccess && emailExpirySeconds > 0 && (
               <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-xl text-xs font-semibold">
                 {emailVerifySuccess}
               </div>
@@ -994,14 +1137,33 @@ export default function ProfileSettingsPage() {
                 />
               </div>
 
-              <div className="flex justify-end text-xs pt-1">
+              <div className="flex items-center justify-between text-xs pt-1">
+                <span
+                  className={`font-medium ${
+                    emailExpirySeconds === 0
+                      ? 'text-red-500 font-semibold'
+                      : emailExpirySeconds <= 15
+                      ? 'text-amber-600'
+                      : 'text-gray-500'
+                  }`}
+                >
+                  {emailExpirySeconds > 0
+                    ? `Code expires in ${formatCountdown(emailExpirySeconds)}`
+                    : 'Code expired'}
+                </span>
                 <button
                   type="button"
-                  disabled={isSavingProfile}
+                  disabled={isSavingProfile || emailResendSeconds > 0}
                   onClick={handleResendEmailChangeCode}
-                  className="text-[#1da055] hover:underline font-semibold cursor-pointer disabled:opacity-50"
+                  className={`font-semibold transition-colors ${
+                    isSavingProfile || emailResendSeconds > 0
+                      ? 'text-gray-400 cursor-not-allowed'
+                      : 'text-[#1da055] hover:underline cursor-pointer'
+                  }`}
                 >
-                  Resend code
+                  {emailResendSeconds > 0
+                    ? `Resend code (${emailResendSeconds}s)`
+                    : 'Resend code'}
                 </button>
               </div>
 
@@ -1016,7 +1178,11 @@ export default function ProfileSettingsPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingProfile || emailVerificationCode.length !== 6}
+                  disabled={
+                    isSavingProfile ||
+                    emailVerificationCode.length !== 6 ||
+                    emailExpirySeconds <= 0
+                  }
                   className="bg-[#1da055] text-white px-5 py-2 rounded-xl text-xs font-semibold hover:bg-green-600 transition-colors shadow-sm cursor-pointer disabled:opacity-50"
                 >
                   {isSavingProfile ? 'Verifying...' : 'Verify & Update'}
@@ -1053,7 +1219,7 @@ export default function ProfileSettingsPage() {
                 {passwordError}
               </div>
             )}
-            {passwordSuccess && (
+            {passwordSuccess && (passwordStep === 'email' || passwordExpirySeconds > 0) && (
               <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-xl text-xs font-semibold">
                 {passwordSuccess}
               </div>
@@ -1095,10 +1261,18 @@ export default function ProfileSettingsPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmittingModal || !verifyEmailInput.trim()}
+                    disabled={
+                      isSubmittingModal ||
+                      !verifyEmailInput.trim() ||
+                      passwordResendSeconds > 0
+                    }
                     className="bg-[#1da055] text-white px-5 py-2 rounded-xl text-xs font-semibold hover:bg-green-600 transition-colors shadow-sm cursor-pointer disabled:opacity-50"
                   >
-                    {isSubmittingModal ? 'Sending Code...' : 'Send Verification Code'}
+                    {isSubmittingModal
+                      ? 'Sending Code...'
+                      : passwordResendSeconds > 0
+                      ? `Send Verification Code (${passwordResendSeconds}s)`
+                      : 'Send Verification Code'}
                   </button>
                 </div>
               </form>
@@ -1132,26 +1306,32 @@ export default function ProfileSettingsPage() {
                 </div>
 
                 <div className="flex items-center justify-between text-xs pt-1">
-                  <button
-                    type="button"
-                    disabled={isSubmittingModal}
-                    onClick={() => {
-                      setPasswordStep('email');
-                      setVerificationCode('');
-                      setPasswordError(null);
-                      setPasswordSuccess(null);
-                    }}
-                    className="text-gray-500 hover:text-black font-medium cursor-pointer"
+                  <span
+                    className={`font-medium ${
+                      passwordExpirySeconds === 0
+                        ? 'text-red-500 font-semibold'
+                        : passwordExpirySeconds <= 15
+                        ? 'text-amber-600'
+                        : 'text-gray-500'
+                    }`}
                   >
-                    ← Change email
-                  </button>
+                    {passwordExpirySeconds > 0
+                      ? `Code expires in ${formatCountdown(passwordExpirySeconds)}`
+                      : 'Code expired'}
+                  </span>
                   <button
                     type="button"
-                    disabled={isSubmittingModal}
+                    disabled={isSubmittingModal || passwordResendSeconds > 0}
                     onClick={handleResendPasswordCode}
-                    className="text-[#1da055] hover:underline font-semibold cursor-pointer"
+                    className={`font-semibold transition-colors ${
+                      isSubmittingModal || passwordResendSeconds > 0
+                        ? 'text-gray-400 cursor-not-allowed'
+                        : 'text-[#1da055] hover:underline cursor-pointer'
+                    }`}
                   >
-                    Resend code
+                    {passwordResendSeconds > 0
+                      ? `Resend code (${passwordResendSeconds}s)`
+                      : 'Resend code'}
                   </button>
                 </div>
 
@@ -1166,7 +1346,11 @@ export default function ProfileSettingsPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmittingModal || verificationCode.length !== 6}
+                    disabled={
+                      isSubmittingModal ||
+                      verificationCode.length !== 6 ||
+                      passwordExpirySeconds <= 0
+                    }
                     className="bg-[#1da055] text-white px-5 py-2 rounded-xl text-xs font-semibold hover:bg-green-600 transition-colors shadow-sm cursor-pointer disabled:opacity-50"
                   >
                     {isSubmittingModal ? 'Verifying...' : 'Verify Code'}
@@ -1178,9 +1362,24 @@ export default function ProfileSettingsPage() {
             {/* STEP 3: New Password Form */}
             {passwordStep === 'reset' && (
               <form onSubmit={handleChangePasswordSubmit} className="space-y-4">
-                <p className="text-xs text-gray-500">
-                  Use 8-64 characters with letters, numbers, and symbols only.
-                </p>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <p className="text-gray-500">
+                    Use 8-64 characters with letters, numbers, and symbols only.
+                  </p>
+                  <span
+                    className={`shrink-0 font-medium ${
+                      passwordExpirySeconds === 0
+                        ? 'text-red-500 font-semibold'
+                        : passwordExpirySeconds <= 15
+                        ? 'text-amber-600'
+                        : 'text-gray-500'
+                    }`}
+                  >
+                    {passwordExpirySeconds > 0
+                      ? formatCountdown(passwordExpirySeconds)
+                      : 'Expired'}
+                  </span>
+                </div>
 
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-gray-700">New Password</label>
@@ -1226,7 +1425,12 @@ export default function ProfileSettingsPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmittingModal || !newPassword || !confirmPassword}
+                    disabled={
+                      isSubmittingModal ||
+                      !newPassword ||
+                      !confirmPassword ||
+                      passwordExpirySeconds <= 0
+                    }
                     className="bg-[#1da055] text-white px-5 py-2 rounded-xl text-xs font-semibold hover:bg-green-600 transition-colors shadow-sm cursor-pointer disabled:opacity-50"
                   >
                     {isSubmittingModal ? 'Updating...' : 'Update Password'}

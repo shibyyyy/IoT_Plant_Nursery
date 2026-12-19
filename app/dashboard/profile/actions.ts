@@ -26,8 +26,26 @@ const transporter = nodemailer.createTransport({
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
 const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
-const MAX_AVATAR_DATA_URL_LENGTH = 5_600_000; // 
+const MAX_AVATAR_DATA_URL_LENGTH = 5_600_000;
 const MAX_OTP_ATTEMPTS = 5;
+const OTP_EXPIRY_MS = 60 * 1000; // 1 minute
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000; // 30 seconds
+
+type OtpSendResult =
+  | {
+      success: true;
+      expiresInSeconds: number;
+      cooldownSeconds: number;
+      error?: undefined;
+      retryAfterSeconds?: undefined;
+    }
+  | {
+      success?: false;
+      error: string;
+      retryAfterSeconds?: number;
+      expiresInSeconds?: undefined;
+      cooldownSeconds?: undefined;
+    };
 
 function hashOtpPayload(payload: string): string {
   return crypto.createHash('sha256').update(payload).digest('hex');
@@ -49,6 +67,21 @@ function unpackOtpToken(rawToken: string): { hash: string; attemptsRemaining: nu
 function timingSafeHexEqual(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
   return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function getResendCooldownSeconds(resetTokenExpiry: string | null | undefined): number {
+  if (!resetTokenExpiry) return 0;
+  const expiryMs = new Date(resetTokenExpiry).getTime();
+  if (!Number.isFinite(expiryMs)) return 0;
+
+  // Derive when the current OTP was issued from the 1-minute expiry (no extra DB column needed)
+  const issuedAtMs = expiryMs - OTP_EXPIRY_MS;
+  const elapsedMs = Date.now() - issuedAtMs;
+
+  if (elapsedMs >= 0 && elapsedMs < OTP_RESEND_COOLDOWN_MS) {
+    return Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000);
+  }
+  return 0;
 }
 
 export async function fetchProfileDataAction() {
@@ -226,7 +259,10 @@ export async function updateUsernameAction(newUsername: string) {
 }
 
 // Step 1 for Email Change (supports email-only or simultaneous username + email change)
-export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: string) {
+export async function sendEmailChangeCodeAction(
+  newEmail: string,
+  newUsername?: string
+): Promise<OtpSendResult> {
   try {
     const cookieStore = await cookies();
     const currentSessionUsername = cookieStore.get('sproutly_session')?.value;
@@ -256,7 +292,7 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
     const supabase = getSupabase();
     const { data: currentUser, error: userError } = await supabase
       .from('UserAcc')
-      .select('AccID, username, email')
+      .select('AccID, username, email, reset_token_expiry')
       .ilike('username', currentSessionUsername)
       .single();
 
@@ -270,6 +306,16 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
 
     if (currentUser.email.trim().toLowerCase() === trimmedNewEmail.toLowerCase()) {
       return { error: 'The new email is the same as your current email.' };
+    }
+
+    const retryAfterSeconds = getResendCooldownSeconds(currentUser.reset_token_expiry);
+    if (retryAfterSeconds > 0) {
+      return {
+        error: `Please wait ${retryAfterSeconds} second${
+          retryAfterSeconds === 1 ? '' : 's'
+        } before requesting a new verification code.`,
+        retryAfterSeconds,
+      };
     }
 
     // Validate new username uniqueness if it is also being changed
@@ -306,7 +352,7 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
     const boundHash = hashOtpPayload(
       `email-change:${currentUser.AccID}:${trimmedNewEmail.toLowerCase()}:${normalizedTargetUsername}:${code}`
     );
-    const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const expiry = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
@@ -320,24 +366,36 @@ export async function sendEmailChangeCodeAction(newEmail: string, newUsername?: 
       return { error: 'Failed to generate verification code.' };
     }
 
-    await transporter.sendMail({
-      from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
-      to: currentUser.email,
-      subject: 'Verify Your Sproutly Email Change',
-      html: `
-        <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-          <h2 style="color: #1da055;">Email Change Verification</h2>
-          <p>We received a request to change your Sproutly account email address to <strong>${trimmedNewEmail}</strong>.</p>
-          <p>Enter the verification code below to approve this change:</p>
-          <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
-            <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+    try {
+      await transporter.sendMail({
+        from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
+        to: currentUser.email,
+        subject: 'Verify Your Sproutly Email Change',
+        html: `
+          <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #1da055;">Email Change Verification</h2>
+            <p>We received a request to change your Sproutly account email address to <strong>${trimmedNewEmail}</strong>.</p>
+            <p>Enter the verification code below to approve this change:</p>
+            <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
+              <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+            </div>
+            <p style="color: #666; font-size: 13px;">This code will expire in 1 minute. If you did not request this change, please ignore this email and secure your account.</p>
           </div>
-          <p style="color: #666; font-size: 13px;">This code will expire in 10 minutes. If you did not request this change, please ignore this email and secure your account.</p>
-        </div>
-      `,
-    });
+        `,
+      });
+    } catch (mailErr) {
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: null, reset_token_expiry: null })
+        .eq('AccID', currentUser.AccID);
+      throw mailErr;
+    }
 
-    return { success: true };
+    return {
+      success: true,
+      expiresInSeconds: OTP_EXPIRY_MS / 1000,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_MS / 1000,
+    };
   } catch (err) {
     console.error('Error sending email change verification code:', err);
     return { error: 'Failed to send verification code to your current email.' };
@@ -631,7 +689,9 @@ export async function removeAvatarAction() {
   }
 }
 
-export async function sendPasswordVerificationCodeAction(inputEmail: string) {
+export async function sendPasswordVerificationCodeAction(
+  inputEmail: string
+): Promise<OtpSendResult> {
   try {
     const cookieStore = await cookies();
     const sessionUsername = cookieStore.get('sproutly_session')?.value;
@@ -648,7 +708,7 @@ export async function sendPasswordVerificationCodeAction(inputEmail: string) {
     const supabase = getSupabase();
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('AccID, email')
+      .select('AccID, email, reset_token_expiry')
       .ilike('username', sessionUsername)
       .single();
 
@@ -660,9 +720,19 @@ export async function sendPasswordVerificationCodeAction(inputEmail: string) {
       return { error: 'The email entered does not match your logged-in account.' };
     }
 
+    const retryAfterSeconds = getResendCooldownSeconds(user.reset_token_expiry);
+    if (retryAfterSeconds > 0) {
+      return {
+        error: `Please wait ${retryAfterSeconds} second${
+          retryAfterSeconds === 1 ? '' : 's'
+        } before requesting a new verification code.`,
+        retryAfterSeconds,
+      };
+    }
+
     const code = crypto.randomInt(100000, 1000000).toString();
     const boundHash = hashOtpPayload(`password-reset:${user.AccID}:${code}`);
-    const expiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const expiry = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
@@ -676,23 +746,35 @@ export async function sendPasswordVerificationCodeAction(inputEmail: string) {
       return { error: 'Failed to generate verification code.' };
     }
 
-    await transporter.sendMail({
-      from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
-      to: user.email,
-      subject: 'Your Sproutly Password Change Verification Code',
-      html: `
-        <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-          <h2 style="color: #1da055;">Password Change Verification</h2>
-          <p>Use the verification code below to confirm your identity and change your Sproutly password:</p>
-          <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
-            <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+    try {
+      await transporter.sendMail({
+        from: `"Sproutly Security" <${process.env.SMTP_USER}>`,
+        to: user.email,
+        subject: 'Your Sproutly Password Change Verification Code',
+        html: `
+          <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #1da055;">Password Change Verification</h2>
+            <p>Use the verification code below to confirm your identity and change your Sproutly password:</p>
+            <div style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px; margin: 24px 0; text-align: center;">
+              <span style="font-family: monospace; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #111827;">${code}</span>
+            </div>
+            <p style="color: #666; font-size: 13px;">This code will expire in 1 minute. If you did not initiate this request, you can ignore this email.</p>
           </div>
-          <p style="color: #666; font-size: 13px;">This code will expire in 10 minutes. If you did not initiate this request, you can ignore this email.</p>
-        </div>
-      `,
-    });
+        `,
+      });
+    } catch (mailErr) {
+      await supabase
+        .from('UserAcc')
+        .update({ reset_token: null, reset_token_expiry: null })
+        .eq('AccID', user.AccID);
+      throw mailErr;
+    }
 
-    return { success: true };
+    return {
+      success: true,
+      expiresInSeconds: OTP_EXPIRY_MS / 1000,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_MS / 1000,
+    };
   } catch (err) {
     console.error('Error sending verification code:', err);
     return { error: 'Failed to send verification email. Please try again.' };

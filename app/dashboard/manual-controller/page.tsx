@@ -29,6 +29,7 @@ const DEFAULT_PARAMETER: ParameterKey = 'Temperature';
 const MAX_LIVE_BUFFER_POINTS = 240;
 const BUFFER_RETENTION_MS = 24 * 60 * 60 * 1000;
 const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
+const MANUAL_PUMP_WATER_MIN_PCT = 40;
 
 const PARAMETER_OPTIONS: { key: ParameterKey; label: string }[] = [
   { key: 'Temperature', label: 'Temperature' },
@@ -189,6 +190,7 @@ export default function ManualControllerPage() {
   const [pumpState, setPumpState] = useState(false);
   const [pumpTimer, setPumpTimer] = useState(30);
   const [shadeState, setShadeState] = useState(false);
+  const [latestWaterLevel, setLatestWaterLevel] = useState<number | null>(null);
 
   const [selectedParameter, setSelectedParameter] = useState<ParameterKey>(DEFAULT_PARAMETER);
   const [liveBuffer, setLiveBuffer] = useState<LiveSensorReading[]>([]);
@@ -207,10 +209,21 @@ export default function ManualControllerPage() {
     activeDeviceIdRef.current = activeDeviceId;
   }, [activeDeviceId]);
 
+  const pumpStateRef = useRef(pumpState);
+  useEffect(() => {
+    pumpStateRef.current = pumpState;
+  }, [pumpState]);
+
+  const latestWaterLevelRef = useRef<number | null>(latestWaterLevel);
+  useEffect(() => {
+    latestWaterLevelRef.current = latestWaterLevel;
+  }, [latestWaterLevel]);
+
   const isDisconnected = !isCheckingDevice && !hasConnectedDevice;
   const isFiltered = selectedParameter !== DEFAULT_PARAMETER;
 
   const resetEquipmentUi = useCallback(() => {
+    pumpStateRef.current = false;
     setPumpState(false);
     setShadeState(false);
   }, []);
@@ -249,6 +262,8 @@ export default function ManualControllerPage() {
 
   // Restore current tab's WebSocket session buffer when navigating back to this view
   useEffect(() => {
+    latestWaterLevelRef.current = null;
+    setLatestWaterLevel(null);
     if (!activeDeviceId || typeof window === 'undefined') {
       setLiveBuffer([]);
       return;
@@ -280,6 +295,8 @@ export default function ManualControllerPage() {
       setActiveDeviceId(res.activeDeviceId ?? null);
 
       if (!connected) {
+        latestWaterLevelRef.current = null;
+        setLatestWaterLevel(null);
         setLiveBuffer([]);
         resetEquipmentUi();
       }
@@ -361,6 +378,8 @@ export default function ManualControllerPage() {
       .on('broadcast', { event: 'sensor-live' }, (msg) => {
         const parsed = parseWebSocketSensorPayload(msg, activeDeviceIdRef.current);
         if (parsed) {
+          latestWaterLevelRef.current = parsed.water_lvl;
+          setLatestWaterLevel(parsed.water_lvl);
           appendWebSocketReading(parsed, activeDeviceIdRef.current);
         }
       })
@@ -377,9 +396,77 @@ export default function ManualControllerPage() {
     };
   }, [hasConnectedDevice, activeDeviceId, appendWebSocketReading]);
 
+  const isWaitingForWaterLevel = hasConnectedDevice && latestWaterLevel === null;
+  const isWaterLevelLow =
+    latestWaterLevel !== null && latestWaterLevel < MANUAL_PUMP_WATER_MIN_PCT;
+  const isPumpBlockedByWater = isWaitingForWaterLevel || isWaterLevelLow;
+  const isPumpToggleDisabled =
+    !isManualControl ||
+    isLockedByOther ||
+    isDisconnected ||
+    (!pumpState && isPumpBlockedByWater);
+
+  const formatWaterPct = (val: number) => val.toFixed(1).replace(/\.0$/, '');
+
+  // Automatically turn OFF the manual pump toggle once water drops below 40%
+  useEffect(() => {
+    if (
+      !hasConnectedDevice ||
+      !isManualControl ||
+      isLockedByOther ||
+      !pumpState ||
+      !pumpStateRef.current ||
+      latestWaterLevel === null ||
+      latestWaterLevel >= MANUAL_PUMP_WATER_MIN_PCT
+    ) {
+      return;
+    }
+
+    // Flip synchronously so back-to-back 1s broadcasts cannot double-log CareAct
+    pumpStateRef.current = false;
+    setPumpState(false);
+    setModeNotice(
+      `Water pump automatically turned OFF because water level dropped below ${MANUAL_PUMP_WATER_MIN_PCT}% (${formatWaterPct(
+        latestWaterLevel
+      )}%).`
+    );
+
+    logCareActivityAction('Water pump turned OFF').then((res) => {
+      if (!res.success) {
+        if (res.error === 'Not authenticated') {
+          setIsManualControl(false);
+          resetEquipmentUi();
+        } else if (res.error) {
+          setModeNotice(res.error);
+        }
+      }
+    });
+  }, [
+    hasConnectedDevice,
+    isManualControl,
+    isLockedByOther,
+    pumpState,
+    latestWaterLevel,
+    resetEquipmentUi,
+  ]);
+
   const handleTogglePump = async () => {
     if (!isManualControl || isLockedByOther || !hasConnectedDevice) return;
     const newState = !pumpState;
+
+    if (newState && isPumpBlockedByWater) {
+      setModeNotice(
+        latestWaterLevel === null
+          ? 'Waiting for live water tank reading before turning on the pump.'
+          : `Water pump cannot be turned ON while water level is below ${MANUAL_PUMP_WATER_MIN_PCT}% (${formatWaterPct(
+              latestWaterLevel
+            )}%).`
+      );
+      return;
+    }
+
+    setModeNotice(null);
+    pumpStateRef.current = newState;
     setPumpState(newState);
     const res = await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
     if (!res.success) {
@@ -707,10 +794,22 @@ export default function ManualControllerPage() {
         </h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
           {/* Water Pump Card */}
-          <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between h-40 sm:h-44 transition-shadow hover:shadow-md">
-            <div className="flex justify-between items-start">
-              <span className="font-bold text-gray-900 text-base sm:text-lg">Water pump</span>
-              <div className="flex items-center space-x-2 bg-gray-50 border border-gray-100 px-2.5 py-1.5 rounded-lg">
+          <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between min-h-40 sm:min-h-44 gap-3 transition-shadow hover:shadow-md">
+            <div className="flex justify-between items-start gap-2">
+              <div className="space-y-1">
+                <span className="font-bold text-gray-900 text-base sm:text-lg block">Water pump</span>
+                {hasConnectedDevice && isWaterLevelLow && latestWaterLevel !== null && (
+                  <span className="inline-block text-[11px] font-semibold text-red-600">
+                    Tank below {MANUAL_PUMP_WATER_MIN_PCT}% ({formatWaterPct(latestWaterLevel)}%) — trigger disabled
+                  </span>
+                )}
+                {hasConnectedDevice && isWaitingForWaterLevel && (
+                  <span className="inline-block text-[11px] font-medium text-gray-500">
+                    Waiting for live water tank reading...
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center space-x-2 bg-gray-50 border border-gray-100 px-2.5 py-1.5 rounded-lg shrink-0">
                 <span className="text-[10px] sm:text-xs font-bold text-gray-800 flex items-center uppercase tracking-wide">
                   {pumpState && !isDisconnected ? (
                     <span className="w-2 h-2 rounded-full bg-green-500 mr-1.5"></span>
@@ -723,9 +822,20 @@ export default function ManualControllerPage() {
                 <button
                   type="button"
                   onClick={handleTogglePump}
-                  disabled={!isManualControl || isLockedByOther || isDisconnected}
-                  className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${
-                    pumpState && !isDisconnected ? 'bg-green-500' : 'bg-gray-200'
+                  disabled={isPumpToggleDisabled}
+                  title={
+                    isWaterLevelLow
+                      ? `Disabled: water level is below ${MANUAL_PUMP_WATER_MIN_PCT}%`
+                      : isWaitingForWaterLevel
+                      ? 'Waiting for live water tank reading'
+                      : undefined
+                  }
+                  className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none ${
+                    isPumpToggleDisabled
+                      ? 'opacity-50 cursor-not-allowed bg-gray-300'
+                      : pumpState && !isDisconnected
+                      ? 'bg-green-500 cursor-pointer'
+                      : 'bg-gray-200 cursor-pointer'
                   }`}
                 >
                   <div
@@ -903,7 +1013,7 @@ export default function ManualControllerPage() {
                   <>· 0 readings · No ESP32 device connected yet</>
                 ) : (
                   <>
-                    · {normalizedChartData.length} WebSocket reading
+                    · WebSocket reading
                     {normalizedChartData.length === 1 ? '' : 's'}
                     {activeDeviceId ? ` · Sensor: ${activeDeviceId}` : ''}
                   </>

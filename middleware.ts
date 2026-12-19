@@ -4,6 +4,7 @@ import type { NextRequest } from 'next/server';
 
 const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const ADMIN_ONLY_PATHS = ['/dashboard/user-roles', '/dashboard/audit-log'];
+const ADMIN_ROLES = ['admin', 'administrator'];
 
 export async function middleware(request: NextRequest) {
   // Allow Server Action RPC calls to pass through so they return a valid Flight payload
@@ -19,7 +20,8 @@ export async function middleware(request: NextRequest) {
   );
 
   if (pathname.startsWith('/dashboard')) {
-    if (!sessionCookie?.value) {
+    const sessionUsername = sessionCookie?.value?.trim();
+    if (!sessionUsername) {
       return NextResponse.redirect(new URL('/', request.url));
     }
 
@@ -39,15 +41,20 @@ export async function middleware(request: NextRequest) {
 
     if (supabaseUrl && supabaseKey) {
       try {
+        const headers: Record<string, string> = {
+          apikey: supabaseKey,
+        };
+        // Only legacy JWT keys (anon / service_role) belong in Authorization: Bearer
+        if (supabaseKey.startsWith('eyJ')) {
+          headers.Authorization = `Bearer ${supabaseKey}`;
+        }
+
         const res = await fetch(
           `${supabaseUrl}/rest/v1/UserAcc?username=ilike.${encodeURIComponent(
-            sessionCookie.value
+            sessionUsername
           )}&select=status,role&limit=1`,
           {
-            headers: {
-              apikey: supabaseKey,
-              Authorization: `Bearer ${supabaseKey}`,
-            },
+            headers,
             cache: 'no-store',
           }
         );
@@ -65,14 +72,22 @@ export async function middleware(request: NextRequest) {
           }
 
           const roleLower = (user?.role || '').trim().toLowerCase();
-          if (isAdminRoute && roleLower !== 'admin') {
+          if (isAdminRoute && !ADMIN_ROLES.includes(roleLower)) {
+            console.warn(
+              `[middleware] Blocked ${pathname} for "${sessionUsername}" (role="${user?.role}")`
+            );
             return NextResponse.redirect(new URL('/dashboard', request.url));
           }
         } else if (isAdminRoute) {
+          console.error(
+            `[middleware] UserAcc lookup failed for ${pathname}: HTTP ${res.status}`,
+            await res.text()
+          );
           return NextResponse.redirect(new URL('/dashboard', request.url));
         }
-      } catch {
+      } catch (err) {
         if (isAdminRoute) {
+          console.error(`[middleware] Error checking admin access for ${pathname}:`, err);
           return NextResponse.redirect(new URL('/dashboard', request.url));
         }
         // Ignore transient network errors; DashboardLayout polling handles recovery
