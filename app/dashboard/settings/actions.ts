@@ -1,10 +1,9 @@
 // app/dashboard/settings/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
-import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { getSavedEsp32LinkAction } from '../actions';
+import { getSupabaseAdmin, requireAuthenticatedUser } from '../rbac';
 import {
   PARAMETER_THRESHOLDS,
   ParameterKey,
@@ -12,21 +11,14 @@ import {
   StatusLevel,
 } from '../thresholds';
 
-const getSupabase = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    '';
-  return createClient(supabaseUrl, supabaseKey);
-};
-
 const SETTING_TO_PARAMETER: Record<SettingColumnKey, ParameterKey> = {
   notTemp: 'Temperature',
   notSoil: 'Soil Moisture',
   notRain: 'Sunlight',
   notTank: 'Water Reservoir',
 };
+
+const ALLOWED_READ_STYLES = new Set(['Statistical', 'Descriptive']);
 
 function buildAlertDescription(params: {
   parameter: ParameterKey;
@@ -45,16 +37,17 @@ function buildAlertDescription(params: {
 
 export async function fetchUserSettingsAction() {
   try {
-    const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
-    if (!sessionUsername) return { success: false };
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) {
+      return { success: false, unauthorized: true, error: 'Not authenticated' };
+    }
 
-    const supabase = getSupabase();
+    const supabase = getSupabaseAdmin();
 
     const { data: userAcc, error: userError } = await supabase
       .from('UserAcc')
       .select('SettingID')
-      .ilike('username', sessionUsername)
+      .eq('AccID', auth.user.AccID)
       .maybeSingle();
 
     if (userError || !userAcc || !userAcc.SettingID) {
@@ -90,8 +83,8 @@ export async function fetchUserSettingsAction() {
     }
 
     return { success: true, settings };
-  } catch (err) {
-    console.error('Error fetching user settings:', err);
+  } catch (err: any) {
+    console.error('Error fetching user settings:', err?.code || err?.message || 'Unknown error');
     return { success: false };
   }
 }
@@ -104,17 +97,50 @@ export async function updateUserSettingsAction(fields: {
   notTank?: boolean;
 }) {
   try {
-    const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
-    if (!sessionUsername) return { success: false, error: 'Not authenticated' };
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) {
+      return { success: false, unauthorized: true, error: 'Not authenticated' };
+    }
 
-    const supabase = getSupabase();
+    if (!fields || typeof fields !== 'object') {
+      return { success: false, error: 'Invalid settings payload.' };
+    }
+
+    const sanitizedFields: {
+      readStyle?: 'Statistical' | 'Descriptive';
+      notTemp?: boolean;
+      notSoil?: boolean;
+      notRain?: boolean;
+      notTank?: boolean;
+    } = {};
+
+    if (fields.readStyle !== undefined) {
+      if (typeof fields.readStyle !== 'string' || !ALLOWED_READ_STYLES.has(fields.readStyle)) {
+        return { success: false, error: 'Invalid reading style.' };
+      }
+      sanitizedFields.readStyle = fields.readStyle as 'Statistical' | 'Descriptive';
+    }
+
+    for (const key of ['notTemp', 'notSoil', 'notRain', 'notTank'] as const) {
+      if (fields[key] !== undefined) {
+        if (typeof fields[key] !== 'boolean') {
+          return { success: false, error: `Invalid value for ${key}.` };
+        }
+        sanitizedFields[key] = fields[key];
+      }
+    }
+
+    if (Object.keys(sanitizedFields).length === 0) {
+      return { success: true };
+    }
+
+    const supabase = getSupabaseAdmin();
 
     // 1. Get UserAcc and existing SettingID
     const { data: userAcc, error: userError } = await supabase
       .from('UserAcc')
       .select('AccID, SettingID')
-      .ilike('username', sessionUsername)
+      .eq('AccID', auth.user.AccID)
       .maybeSingle();
 
     if (userError || !userAcc) return { success: false, error: 'User not found' };
@@ -142,7 +168,7 @@ export async function updateUserSettingsAction(fields: {
         notSoil: true,
         notRain: true,
         notTank: true,
-        ...fields,
+        ...sanitizedFields,
       };
 
       const { data: newSetting, error: insertError } = await supabase
@@ -183,16 +209,16 @@ export async function updateUserSettingsAction(fields: {
       // Update existing UserSettings row
       const { error: updateError } = await supabase
         .from('UserSettings')
-        .update(fields)
+        .update(sanitizedFields)
         .eq('SettingID', settingId);
 
-      if (updateError) return { success: false, error: updateError.message };
+      if (updateError) return { success: false, error: 'Failed to update settings.' };
     }
 
     // 2. Detect any notification switches turned from false -> true
     const toggleColumns: SettingColumnKey[] = ['notTemp', 'notSoil', 'notRain', 'notTank'];
     const reEnabledColumns = toggleColumns.filter(
-      (col) => fields[col] === true && previousSettings[col] === false
+      (col) => sanitizedFields[col] === true && previousSettings[col] === false
     );
 
     // 3. Immediately evaluate the latest EnvParam reading for re-enabled parameters
@@ -210,7 +236,7 @@ export async function updateUserSettingsAction(fields: {
           .maybeSingle();
 
         if (latestEnv) {
-          const effectiveReadStyle = fields.readStyle || previousSettings.readStyle;
+          const effectiveReadStyle = sanitizedFields.readStyle || previousSettings.readStyle;
           const nowIso = new Date().toISOString();
           const notificationsToInsert: {
             AccID: number;
@@ -254,7 +280,10 @@ export async function updateUserSettingsAction(fields: {
               .insert(notificationsToInsert);
 
             if (notifError) {
-              console.error('Error inserting resumed threshold notifications:', notifError);
+              console.error(
+                'Error inserting resumed threshold notifications:',
+                notifError?.code || notifError?.message || 'Unknown error'
+              );
             }
           }
         }
@@ -265,7 +294,7 @@ export async function updateUserSettingsAction(fields: {
     revalidatePath('/dashboard/settings');
     return { success: true };
   } catch (err: any) {
-    console.error('Error updating user settings:', err);
-    return { success: false, error: err.message };
+    console.error('Error updating user settings:', err?.code || err?.message || 'Unknown error');
+    return { success: false, error: 'Failed to update settings.' };
   }
 }

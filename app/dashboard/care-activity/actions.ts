@@ -1,8 +1,12 @@
 // app/dashboard/care-activity/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
 import { getSavedEsp32LinkAction } from '../actions';
+import { getSupabaseAdmin, requireAuthenticatedUser } from '../rbac';
+import { sanitizeImageUrl } from '../session';
+
+const MAX_CAREACT_ROWS = 200;
+const MAX_USERACC_ROWS = 200;
 
 const avatarColors = [
   'bg-[#6fe6ff]',
@@ -12,18 +16,23 @@ const avatarColors = [
   'bg-[#ffd166]',
 ];
 
-const getSupabase = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
-  if (!supabaseUrl || !supabaseKey) {
-    throw new Error('Missing Supabase server configuration.');
-  }
-  return createClient(supabaseUrl, supabaseKey);
-};
-
 export async function fetchCareActivitiesAction() {
   try {
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) {
+      return {
+        success: false,
+        unauthorized: true,
+        error: 'Not authenticated',
+        hasConnectedDevice: false,
+        activeDeviceId: null,
+        activeDeviceName: null,
+        plantName: null,
+        activities: [],
+        users: [],
+      };
+    }
+
     const savedRes = await getSavedEsp32LinkAction();
     const rawDeviceId = savedRes?.success ? savedRes.savedDevice?.deviceId ?? null : null;
     const activeDeviceId = typeof rawDeviceId === 'string' ? rawDeviceId.trim() : null;
@@ -41,7 +50,7 @@ export async function fetchCareActivitiesAction() {
       };
     }
 
-    const supabase = getSupabase();
+    const supabase = getSupabaseAdmin();
 
     // Resolve the current plant name associated with the connected device
     let plantName: string | null = null;
@@ -62,7 +71,8 @@ export async function fetchCareActivitiesAction() {
     let careQuery = supabase
       .from('CareAct')
       .select('*')
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(MAX_CAREACT_ROWS);
 
     if (activeDeviceId !== 'ESP32-WIFIMANAGER-AP') {
       careQuery = careQuery.eq('device_id', activeDeviceId);
@@ -71,10 +81,10 @@ export async function fetchCareActivitiesAction() {
     const { data: careActs, error: careError } = await careQuery;
 
     if (careError || !careActs) {
-      console.error('Error fetching CareAct:', careError);
+      console.error('Error fetching CareAct:', careError?.code || careError?.message || 'Unknown error');
       return {
         success: false,
-        error: careError?.message || 'Failed to load CareAct records.',
+        error: 'Failed to load CareAct records.',
         hasConnectedDevice: true,
         activeDeviceId,
         activeDeviceName,
@@ -87,10 +97,11 @@ export async function fetchCareActivitiesAction() {
     // 2. Fetch UserAcc rows matching schema columns (AccID, username, profile)
     const { data: usersData, error: userError } = await supabase
       .from('UserAcc')
-      .select('AccID, username, profile');
+      .select('AccID, username, profile')
+      .limit(MAX_USERACC_ROWS);
 
     if (userError) {
-      console.error('Error fetching UserAcc:', userError);
+      console.error('Error fetching UserAcc:', userError.code || userError.message || 'Unknown error');
     }
 
     const userMap = new Map<number, { username: string; image: string | null }>();
@@ -99,7 +110,7 @@ export async function fetchCareActivitiesAction() {
         if (u.AccID !== undefined && u.AccID !== null) {
           userMap.set(Number(u.AccID), {
             username: u.username || `User #${u.AccID}`,
-            image: u.profile || null,
+            image: sanitizeImageUrl(u.profile),
           });
         }
       });
@@ -148,10 +159,13 @@ export async function fetchCareActivitiesAction() {
       users: uniqueUsers,
     };
   } catch (err: any) {
-    console.error('Unexpected error fetching care activities:', err);
+    console.error(
+      'Unexpected error fetching care activities:',
+      err?.code || err?.message || 'Unknown error'
+    );
     return {
       success: false,
-      error: err?.message || 'Unexpected error fetching care activities.',
+      error: 'Unexpected error fetching care activities.',
       hasConnectedDevice: false,
       activeDeviceId: null,
       activeDeviceName: null,

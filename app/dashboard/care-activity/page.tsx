@@ -1,7 +1,7 @@
 // app/dashboard/care-activity/page.tsx
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { fetchCareActivitiesAction } from './actions';
 
 interface CareActivityItem {
@@ -33,10 +33,26 @@ export default function CareActivityPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
+  const isRedirectingRef = useRef(false);
+  const intervalIdRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   const isDisconnected = !isLoading && !hasConnectedDevice;
 
   const loadData = useCallback(async () => {
+    if (isRedirectingRef.current) return;
     const res = await fetchCareActivitiesAction();
+    if (isRedirectingRef.current) return;
+
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      isRedirectingRef.current = true;
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
+      window.location.href = '/';
+      return;
+    }
+
     const connected = Boolean(res.hasConnectedDevice && res.activeDeviceId);
     setHasConnectedDevice(connected);
     setActiveDeviceId(res.activeDeviceId ?? null);
@@ -66,10 +82,13 @@ export default function CareActivityPage() {
     window.addEventListener('focus', handleDeviceSync);
 
     // Auto-refresh polling every 10 seconds
-    const intervalId = setInterval(loadData, 10000);
+    intervalIdRef.current = setInterval(loadData, 10000);
 
     return () => {
-      clearInterval(intervalId);
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
       window.removeEventListener('sproutly:device-changed', handleDeviceSync);
       window.removeEventListener('focus', handleDeviceSync);
     };
@@ -172,6 +191,7 @@ export default function CareActivityPage() {
             </div>
             <input
               type="text"
+              maxLength={200}
               placeholder="Search description, user, or device"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
@@ -262,6 +282,7 @@ export default function CareActivityPage() {
                             <img
                               src={activity.userImage}
                               alt={activity.user}
+                              referrerPolicy="no-referrer"
                               className="w-7 h-7 sm:w-8 sm:h-8 rounded-full object-cover shrink-0 border border-gray-200 shadow-sm"
                             />
                           ) : (

@@ -2,7 +2,6 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useRouter } from 'next/navigation';
 import {
   fetchUsersDataAction,
   updateUserRoleAction,
@@ -11,7 +10,6 @@ import {
 } from './actions';
 
 export default function UserRolesPage() {
-  const router = useRouter();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -48,24 +46,73 @@ export default function UserRolesPage() {
   });
 
   const isMutatingRef = useRef(false);
+  const isFetchingRef = useRef(false);
+  const intervalIdRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopPollingRef = useRef(false);
+
+  const stopPolling = useCallback(() => {
+    stopPollingRef.current = true;
+    if (intervalIdRef.current !== null) {
+      clearInterval(intervalIdRef.current);
+      intervalIdRef.current = null;
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
-    const res = await fetchUsersDataAction(searchQuery, roleFilter, statusFilter);
-    if (res.success && !isMutatingRef.current) {
-      setUsers(res.users);
-      setMetrics(res.metrics);
+    if (isFetchingRef.current || stopPollingRef.current) return;
+    isFetchingRef.current = true;
+    try {
+      const res = await fetchUsersDataAction(searchQuery, roleFilter, statusFilter);
+      if (res.success && !isMutatingRef.current) {
+        setUsers(res.users);
+        setMetrics(res.metrics);
+      } else if (!res.success) {
+        setUsers([]);
+        setMetrics({
+          totalAccounts: 0,
+          activeCount: 0,
+          onlineCount: 0,
+          adminCount: 0,
+          deactivatedCount: 0,
+        });
+        setPageNotice({ type: 'error', text: res.error || 'Failed to load users data.' });
+        stopPolling();
+      }
+    } catch {
+      setUsers([]);
+      setPageNotice({ type: 'error', text: 'Failed to load users data.' });
+      stopPolling();
+    } finally {
+      isFetchingRef.current = false;
+      setLoading(false);
     }
-    setLoading(false);
-  }, [searchQuery, roleFilter, statusFilter]);
+  }, [searchQuery, roleFilter, statusFilter, stopPolling]);
 
   useEffect(() => {
+    stopPollingRef.current = false;
     loadData();
 
-    const intervalId = setInterval(() => {
-      loadData();
+    intervalIdRef.current = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
     }, 10000);
 
-    return () => clearInterval(intervalId);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !stopPollingRef.current) {
+        loadData();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
+    };
   }, [loadData]);
 
   // Reset to page 1 whenever filters change
@@ -150,7 +197,7 @@ export default function UserRolesPage() {
             type: 'success',
             text: 'You promoted another user to Administrator. You have been demoted to Staff and logged out.',
           });
-          router.push('/');
+          window.location.href = '/';
           return;
         }
         setPageNotice({ type: 'success', text: `Role updated to ${newRole}.` });
@@ -285,6 +332,7 @@ export default function UserRolesPage() {
             </span>
             <input
               type="text"
+              maxLength={254}
               placeholder="Search name or email"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -364,6 +412,7 @@ export default function UserRolesPage() {
                               <img
                                 src={user.profile}
                                 alt={user.username}
+                                referrerPolicy="no-referrer"
                                 className="w-8 h-8 rounded-full object-cover border border-gray-200 shrink-0"
                               />
                             ) : (
@@ -570,6 +619,7 @@ export default function UserRolesPage() {
                 <input
                   type="email"
                   required
+                  maxLength={254}
                   disabled={isAddingUser}
                   value={newUserEmail}
                   onChange={(e) => {

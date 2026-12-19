@@ -13,6 +13,7 @@ import {
   refreshSessionActivityAction,
   disconnectEsp32DeviceAction,
   getSavedEsp32LinkAction,
+  markNotificationReadAction,
 } from './actions';
 
 const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -28,24 +29,24 @@ interface NotificationItem {
   isRead: boolean;
 }
 
-function clearClientConnectedDeviceCookie() {
-  if (typeof document !== 'undefined') {
-    document.cookie = 'sproutly_connected_device=; path=/; max-age=0; SameSite=Lax';
-  }
-}
+function getSafeProfileUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
 
-function readClientConnectedDeviceId(): string | null {
-  if (typeof document === 'undefined') return null;
-  const match = document.cookie
-    .split('; ')
-    .find((row) => row.startsWith('sproutly_connected_device='));
-  if (!match) return null;
+  // Allow safe relative paths (reject protocol-relative "//")
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+
+  // Allow raster base64 data URLs only (excludes image/svg+xml)
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+
   try {
-    const raw = decodeURIComponent(match.split('=').slice(1).join('='));
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.deviceId === 'string' && parsed.deviceId.trim()
-      ? parsed.deviceId.trim()
-      : null;
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.toString() : null;
   } catch {
     return null;
   }
@@ -100,12 +101,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let isDisposed = false;
 
-    const initialCookieId = readClientConnectedDeviceId();
-    if (initialCookieId && !connectedDeviceIdRef.current) {
-      connectedDeviceIdRef.current = initialCookieId;
-      setConnectedDeviceId(initialCookieId);
-    }
-
     const subscribeToBatteryChannel = () => {
       if (isDisposed) return;
 
@@ -124,28 +119,26 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         .on('broadcast', { event: 'battery-live' }, ({ payload }) => {
           if (!payload) return;
           const incomingId = String(payload.deviceId || '').trim();
-          const currentId = connectedDeviceIdRef.current || readClientConnectedDeviceId();
+          const currentId = connectedDeviceIdRef.current;
 
-          if (!currentId || incomingId === currentId) {
-            if (!connectedDeviceIdRef.current && currentId) {
-              connectedDeviceIdRef.current = currentId;
-              setConnectedDeviceId(currentId);
-            }
+          // Require an actively linked device and an exact device ID match
+          if (!currentId || !incomingId || incomingId !== currentId) return;
 
-            const pct = Math.min(Math.max(Math.round(Number(payload.battery ?? 0)), 0), 100);
-            const rawCharging = payload.isCharging ?? payload.charging;
-            const isCharging =
-              typeof rawCharging === 'boolean'
-                ? rawCharging
-                : rawCharging === 'true' || rawCharging === 1;
+          const rawBattery = Number(payload.battery);
+          if (!Number.isFinite(rawBattery)) return;
+          const pct = Math.min(Math.max(Math.round(rawBattery), 0), 100);
+          const rawCharging = payload.isCharging ?? payload.charging;
+          const isCharging =
+            typeof rawCharging === 'boolean'
+              ? rawCharging
+              : rawCharging === 'true' || rawCharging === 1;
 
-            setLiveBattery({
-              percent: Number.isFinite(pct) ? pct : 0,
-              isCharging,
-              hasReading: true,
-              updatedAt: Date.now(),
-            });
-          }
+          setLiveBattery({
+            percent: pct,
+            isCharging,
+            hasReading: true,
+            updatedAt: Date.now(),
+          });
         })
         .subscribe((status) => {
           if (isDisposed) return;
@@ -193,30 +186,27 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
   }, []);
 
-  // Keep connected device state synchronized across panels and connect/disconnect events
+  // Keep connected device state synchronized across panels via verified httpOnly cookie
   useEffect(() => {
     const syncConnectedDevice = async () => {
       if (isLoggingOutRef.current) return;
-      const cookieDeviceId = readClientConnectedDeviceId();
-      if (cookieDeviceId) {
-        setConnectedDeviceId(cookieDeviceId);
-      }
 
       try {
         const res = await getSavedEsp32LinkAction();
         if (res.success) {
-          setConnectedDeviceId(res.savedDevice?.deviceId || null);
+          const nextId = res.savedDevice?.deviceId || null;
+          connectedDeviceIdRef.current = nextId;
+          setConnectedDeviceId(nextId);
         }
-      } catch {
-        if (!cookieDeviceId) {
-          setConnectedDeviceId(null);
-        }
+      } catch (err) {
+        console.error('Error syncing connected ESP32 device:', err);
       }
     };
 
     const handleDeviceChanged = (event: Event) => {
       const customEvent = event as CustomEvent<{ deviceId?: string } | null>;
       const nextId = customEvent.detail?.deviceId?.trim() || null;
+      connectedDeviceIdRef.current = nextId;
       setConnectedDeviceId(nextId);
       if (!nextId) {
         setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
@@ -239,8 +229,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     );
 
     const clearDeviceSession = () => {
-      clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
+      connectedDeviceIdRef.current = null;
       setConnectedDeviceId(null);
       setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
     };
@@ -252,6 +242,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       setShowNotifications(false);
       setIsMobileMenuOpen(false);
       setShowExpiredPopup(true);
+    };
+
+    const triggerDeactivatedSession = () => {
+      if (isLoggingOutRef.current) return;
+      isLoggingOutRef.current = true;
+      clearDeviceSession();
+      setShowNotifications(false);
+      setIsMobileMenuOpen(false);
+      setShowDeactivatedPopup(true);
     };
 
     const handleUserActivity = () => {
@@ -271,6 +270,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           .then((res) => {
             if (res?.expired) {
               triggerExpiredSession();
+            } else if (res?.deactivated) {
+              triggerDeactivatedSession();
             } else if (res?.unauthenticated && !isLoggingOutRef.current) {
               isLoggingOutRef.current = true;
               clearDeviceSession();
@@ -302,13 +303,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         // Show deactivated notice pop-up immediately when status turns Deactivated
         if (layoutData.deactivated) {
-          if (!isLoggingOutRef.current) {
-            isLoggingOutRef.current = true;
-            clearDeviceSession();
-            setShowNotifications(false);
-            setIsMobileMenuOpen(false);
-            setShowDeactivatedPopup(true);
-          }
+          triggerDeactivatedSession();
           return;
         }
 
@@ -322,33 +317,20 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         }
 
         if (layoutData.success && layoutData.userData) {
-          const { AccID, username, role, profile } = layoutData.userData;
+          const { username, role, profile } = layoutData.userData;
           setUserRole(role || 'Staff');
           setUserName(username || 'Staff');
-          setUserProfile(profile || null);
+          setUserProfile(getSafeProfileUrl(profile));
 
-          const { count, error: notifError } = await supabaseClient
-            .from('Notification')
-            .select('*', { count: 'exact', head: true })
-            .eq('AccID', AccID)
-            .eq('isRead', false);
-
-          if (!notifError && count !== null) {
-            setUnreadCount(count);
+          if (typeof layoutData.unreadCount === 'number') {
+            setUnreadCount(layoutData.unreadCount);
           }
 
-          const { data: notifList, error: listError } = await supabaseClient
-            .from('Notification')
-            .select('*')
-            .eq('AccID', AccID)
-            .eq('isRead', false)
-            .order('created_at', { ascending: false })
-            .limit(20);
-
-          if (!listError && notifList) {
+          if (Array.isArray(layoutData.recentNotifications)) {
             setRecentNotifications(
-              notifList.filter(
-                (item) => !item.isRead && !markingReadIdsRef.current.has(item.NotifID)
+              layoutData.recentNotifications.filter(
+                (item: NotificationItem) =>
+                  !item.isRead && !markingReadIdsRef.current.has(item.NotifID)
               )
             );
           }
@@ -410,20 +392,31 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const handlePopupMarkAsRead = async (notifID: number, currentIsRead: boolean) => {
     if (currentIsRead || markingReadIdsRef.current.has(notifID)) return;
 
+    const targetItem = recentNotifications.find((item) => item.NotifID === notifID);
     markingReadIdsRef.current.add(notifID);
     setRecentNotifications((prev) => prev.filter((item) => item.NotifID !== notifID));
     setUnreadCount((prev) => Math.max(0, prev - 1));
 
-    try {
-      const { error } = await supabaseClient
-        .from('Notification')
-        .update({ isRead: true })
-        .eq('NotifID', notifID);
+    const rollbackNotification = () => {
+      if (targetItem) {
+        setRecentNotifications((prev) => {
+          if (prev.some((item) => item.NotifID === notifID)) return prev;
+          return [targetItem, ...prev].sort(
+            (a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)
+          );
+        });
+      }
+      setUnreadCount((prev) => prev + 1);
+    };
 
-      if (error) {
-        console.error('Error marking notification as read:', error);
+    try {
+      const res = await markNotificationReadAction(notifID);
+      if (!res.success) {
+        rollbackNotification();
+        console.error('Error marking notification as read:', res.error);
       }
     } catch (err) {
+      rollbackNotification();
       console.error('Error marking notification as read:', err);
     } finally {
       markingReadIdsRef.current.delete(notifID);
@@ -458,6 +451,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   const isAdmin = userRole.toLowerCase() === 'admin' || userRole.toLowerCase() === 'administrator';
   const navItems = isAdmin ? [...baseNavItems, ...adminNavItems] : baseNavItems;
+  const safeUserProfile = getSafeProfileUrl(userProfile);
 
   const clampedBattery = Math.min(Math.max(liveBattery.percent, 0), 100);
   const isBatteryCharging = Boolean(
@@ -662,8 +656,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             >
               {/* Sidebar Profile Image or Initials */}
               <div className="w-9 h-9 rounded-full bg-white text-[#1da055] font-bold flex items-center justify-center shrink-0 text-xs overflow-hidden shadow-inner">
-                {userProfile ? (
-                  <img src={userProfile} alt="Profile" className="w-full h-full object-cover" />
+                {safeUserProfile ? (
+                  <img src={safeUserProfile} alt="Profile" className="w-full h-full object-cover" />
                 ) : (
                   userName.substring(0, 2).toUpperCase()
                 )}
@@ -678,7 +672,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               action={logoutAction}
               onSubmit={() => {
                 isLoggingOutRef.current = true;
-                clearClientConnectedDeviceCookie();
+                connectedDeviceIdRef.current = null;
                 setConnectedDeviceId(null);
                 setLiveBattery({ percent: 0, isCharging: false, hasReading: false, updatedAt: 0 });
                 disconnectEsp32DeviceAction().catch(() => {});

@@ -37,7 +37,6 @@ import {
   getSavedEsp32LinkAction,
   connectEsp32DeviceAction,
   disconnectEsp32DeviceAction,
-  saveSunlightExposureAction,
   type Esp32DeviceItem,
   type ExportEnvRow,
 } from './actions';
@@ -58,8 +57,14 @@ const ACTIVITY_PING_THROTTLE_MS = 30 * 1000;
 const WIFIMANAGER_PORTAL_AP = 'Sproutly-Setup';
 const WIFIMANAGER_PORTAL_IP = '192.168.4.1';
 const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
+const DEVICE_ID_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
 
 const METRIC_KEYS: MetricKey[] = ['Temperature', 'Soil Moisture', 'Sunlight', 'Water Tank'];
+
+const clampFinite = (val: unknown, min: number, max: number, fallback: number): number => {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(Math.max(val, min), max);
+};
 
 const getTemperatureCondition = (val: number): ConditionTheme => {
   if (val < 22) {
@@ -308,13 +313,8 @@ function escapeHtml(text: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function clearClientConnectedDeviceCookie() {
-  if (typeof document !== 'undefined') {
-    document.cookie = 'sproutly_connected_device=; path=/; max-age=0; SameSite=Lax';
-  }
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function notifyDeviceChanged(device: Esp32DeviceItem | null) {
@@ -725,6 +725,7 @@ export default function DashboardPage() {
   };
 
   // Subscribe to Realtime Presence & Broadcast for live ESP32 device discovery + live 4 cards
+  // (Browser no longer subscribes to EnvParam postgres_changes; chart updates via server action polling)
   useEffect(() => {
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
     const supabaseKey =
@@ -772,14 +773,19 @@ export default function DashboardPage() {
         if (!latest) return;
 
         const deviceId = String(latest.deviceId || presenceKey || '').trim();
-        if (!deviceId) return;
+        if (!deviceId || !DEVICE_ID_REGEX.test(deviceId)) return;
+
+        const rawName = typeof latest.name === 'string' ? latest.name.trim() : '';
+        const rawApSsid = typeof latest.apSsid === 'string' ? latest.apSsid.trim() : '';
+        const rawPortalIp = typeof latest.portalIp === 'string' ? latest.portalIp.trim() : '';
+        const rawWifiSsid = typeof latest.wifiSsid === 'string' ? latest.wifiSsid.trim() : '';
 
         nextPresenceUnits.push({
           deviceId,
-          name: String(latest.name || `Sproutly Outdoor ESP32 (${deviceId})`),
-          apSsid: String(latest.apSsid || WIFIMANAGER_PORTAL_AP),
-          portalIp: String(latest.portalIp || WIFIMANAGER_PORTAL_IP),
-          wifiSsid: latest.wifiSsid ? String(latest.wifiSsid) : null,
+          name: (rawName || `Sproutly Outdoor ESP32 (${deviceId})`).slice(0, 80),
+          apSsid: (rawApSsid || WIFIMANAGER_PORTAL_AP).slice(0, 64),
+          portalIp: (rawPortalIp || WIFIMANAGER_PORTAL_IP).slice(0, 15),
+          wifiSsid: rawWifiSsid ? rawWifiSsid.slice(0, 64) : null,
           status: 'Online',
           lastSeen: new Date().toISOString(),
           source: 'realtime-presence',
@@ -792,15 +798,20 @@ export default function DashboardPage() {
 
     const markBroadcastDeviceOnline = (payload: any) => {
       const deviceId = String(payload?.deviceId || '').trim();
-      if (!deviceId) return;
+      if (!deviceId || !DEVICE_ID_REGEX.test(deviceId)) return;
+
+      const rawName = typeof payload?.name === 'string' ? payload.name.trim() : '';
+      const rawApSsid = typeof payload?.apSsid === 'string' ? payload.apSsid.trim() : '';
+      const rawPortalIp = typeof payload?.portalIp === 'string' ? payload.portalIp.trim() : '';
+      const rawWifiSsid = typeof payload?.wifiSsid === 'string' ? payload.wifiSsid.trim() : '';
 
       broadcastUnits.set(deviceId, {
         item: {
           deviceId,
-          name: String(payload.name || 'Sproutly Outdoor ESP32'),
-          apSsid: String(payload.apSsid || WIFIMANAGER_PORTAL_AP),
-          portalIp: String(payload.portalIp || WIFIMANAGER_PORTAL_IP),
-          wifiSsid: payload.wifiSsid ? String(payload.wifiSsid) : null,
+          name: (rawName || 'Sproutly Outdoor ESP32').slice(0, 80),
+          apSsid: (rawApSsid || WIFIMANAGER_PORTAL_AP).slice(0, 64),
+          portalIp: (rawPortalIp || WIFIMANAGER_PORTAL_IP).slice(0, 15),
+          wifiSsid: rawWifiSsid ? rawWifiSsid.slice(0, 64) : null,
           status: 'Online',
           lastSeen: new Date().toISOString(),
           source: 'realtime-presence',
@@ -823,23 +834,28 @@ export default function DashboardPage() {
 
         const currentActiveId = activeDeviceIdRef.current;
         if (!payload || !currentActiveId) return;
-        if (payload.deviceId !== currentActiveId) return;
+        if (String(payload.deviceId || '').trim() !== currentActiveId) return;
 
         liveTelemetryDeviceIdRef.current = currentActiveId;
 
         const prevSunlight = latestSunlightStateRef.current;
-        const nextSunlight =
-          typeof payload.sunlight === 'number' ? payload.sunlight : prevSunlight;
+        const nextSunlight = clampFinite(payload.sunlight, 0, 10000, prevSunlight);
+        const hasIncomingDuration =
+          typeof payload.sunlight_duration === 'number' &&
+          Number.isFinite(payload.sunlight_duration) &&
+          payload.sunlight_duration > 0;
+        const incomingDurationSec = hasIncomingDuration
+          ? Math.floor(Math.min(payload.sunlight_duration, 86400))
+          : 0;
         const wasExposed = prevSunlight > 0 || sunlightExposureStartMsRef.current !== null;
         const isNowExposed = nextSunlight > 0;
         latestSunlightStateRef.current = nextSunlight;
 
         if (isNowExposed) {
-          if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration > 0) {
-            const incomingSec = Math.floor(payload.sunlight_duration);
-            sunlightExposureStartMsRef.current = Date.now() - incomingSec * 1000;
-            liveSunlightSecondsRef.current = incomingSec;
-            setLiveSunlightSeconds(incomingSec);
+          if (hasIncomingDuration) {
+            sunlightExposureStartMsRef.current = Date.now() - incomingDurationSec * 1000;
+            liveSunlightSecondsRef.current = incomingDurationSec;
+            setLiveSunlightSeconds(incomingDurationSec);
           } else if (!wasExposed) {
             sunlightExposureStartMsRef.current =
               Date.now() - liveSunlightSecondsRef.current * 1000;
@@ -856,51 +872,20 @@ export default function DashboardPage() {
             setLiveSunlightSeconds(preservedSec);
             sunlightExposureStartMsRef.current = null;
           }
-          if (typeof payload.sunlight_duration === 'number' && payload.sunlight_duration > 0) {
-            const incomingSec = Math.floor(payload.sunlight_duration);
-            liveSunlightSecondsRef.current = incomingSec;
-            setLiveSunlightSeconds(incomingSec);
+          if (hasIncomingDuration) {
+            liveSunlightSecondsRef.current = incomingDurationSec;
+            setLiveSunlightSeconds(incomingDurationSec);
           }
         }
 
-        setLatestStats((prev) => {
-          const nextTemp =
-            typeof payload.temperature === 'number' ? payload.temperature : prev.temperature;
-          const nextSoil = typeof payload.soil === 'number' ? payload.soil : prev.soil;
-          const nextWater =
-            typeof payload.water_lvl === 'number' ? payload.water_lvl : prev.water_lvl;
-
-          return {
-            ...prev,
-            temperature: nextTemp,
-            soil: nextSoil,
-            sunlight: nextSunlight,
-            water_lvl: nextWater,
-          };
-        });
+        setLatestStats((prev) => ({
+          ...prev,
+          temperature: clampFinite(payload.temperature, -20, 80, prev.temperature),
+          soil: clampFinite(payload.soil, 0, 100, prev.soil),
+          sunlight: nextSunlight,
+          water_lvl: clampFinite(payload.water_lvl, 0, 100, prev.water_lvl),
+        }));
       })
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'EnvParam' },
-        (payload) => {
-          const insertedDeviceId = String((payload.new as any)?.device_id || '').trim();
-          if (!insertedDeviceId || insertedDeviceId !== activeDeviceIdRef.current) return;
-          const insertedCreatedAt = (payload.new as any)?.created_at ?? null;
-          const insertedMs = insertedCreatedAt ? Date.parse(String(insertedCreatedAt)) : NaN;
-          if (Number.isFinite(insertedMs)) {
-            lastSavedEnvCreatedAtMsRef.current =
-              lastSavedEnvCreatedAtMsRef.current === null
-                ? insertedMs
-                : Math.max(lastSavedEnvCreatedAtMsRef.current, insertedMs);
-          }
-          // Reset accumulated sunlight counter after saving to the database
-          resetLiveSunlightAfterSave(latestSunlightStateRef.current > 0);
-          const latestToday = formatDateInputLocal(new Date());
-          if (!isLivePausedRef.current && selectedDateRef.current === latestToday) {
-            loadData(true);
-          }
-        }
-      )
       .subscribe();
 
     const pruneTimer = window.setInterval(publishMergedLiveUnits, 1000);
@@ -909,7 +894,7 @@ export default function DashboardPage() {
       window.clearInterval(pruneTimer);
       browserSupabase.removeChannel(channel);
     };
-  }, [loadData, resetLiveSunlightAfterSave]);
+  }, []);
 
   const scanLocalWiFiManagerPortal = useCallback(async (preserveSelection = false) => {
     const scanEpoch = connectionEpochRef.current;
@@ -1079,7 +1064,6 @@ export default function DashboardPage() {
     setIsLinkingDevice(true);
     setConnectFeedback(null);
 
-    clearClientConnectedDeviceCookie();
     notifyDeviceChanged(null);
     confirmedLiveDeviceIdRef.current = null;
     setSavedLinkedDevice(null);
@@ -1127,7 +1111,6 @@ export default function DashboardPage() {
 
       const message = `${device.name} (${device.deviceId}) went offline and was automatically disconnected.`;
 
-      clearClientConnectedDeviceCookie();
       notifyDeviceChanged(null);
       confirmedLiveDeviceIdRef.current = null;
       setSavedLinkedDevice(null);
@@ -1479,6 +1462,7 @@ export default function DashboardPage() {
 <html>
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
   <title>Sproutly EnvParam Report - ${escapeHtml(nurseryName)}</title>
   <style>
     * { box-sizing: border-box; }
@@ -1546,7 +1530,9 @@ export default function DashboardPage() {
         printFrame.contentWindow?.focus();
         printFrame.contentWindow?.print();
         setTimeout(() => {
-          document.body.removeChild(printFrame);
+          if (printFrame.parentNode) {
+            document.body.removeChild(printFrame);
+          }
         }, 1000);
       }, 250);
     }
@@ -1560,7 +1546,6 @@ export default function DashboardPage() {
       liveSunlightSecondsRef.current = 0;
       lastSavedEnvCreatedAtMsRef.current = null;
       setLiveSunlightSeconds(0);
-      clearClientConnectedDeviceCookie();
       disconnectEsp32DeviceAction().catch(() => {});
       notifyDeviceChanged(null);
       confirmedLiveDeviceIdRef.current = null;
@@ -1599,7 +1584,7 @@ export default function DashboardPage() {
           .then((res) => {
             if (res?.expired) {
               triggerExpiredSession();
-            } else if (res?.unauthenticated && !isSessionExpiredRef.current) {
+            } else if ((res?.unauthenticated || res?.deactivated) && !isSessionExpiredRef.current) {
               isSessionExpiredRef.current = true;
               clearSessionDeviceState();
               window.location.replace('/');
@@ -1640,10 +1625,11 @@ export default function DashboardPage() {
 
     if (isLivePaused || !isViewingToday) return;
 
+    // Poll every 1 minute via authenticated server action (replaces browser postgres_changes)
     const intervalId = setInterval(() => {
       setTodayDateStr(formatDateInputLocal(new Date()));
       loadData();
-    }, 300000);
+    }, 60000);
 
     return () => clearInterval(intervalId);
   }, [loadData, isLivePaused, isViewingToday]);
@@ -1655,17 +1641,25 @@ export default function DashboardPage() {
   };
 
   const handleSaveName = async () => {
-    if (tempName.trim()) {
-      const newPlant = tempName.trim();
-      setNurseryName(newPlant);
+    const newPlant = tempName.trim();
+    if (!newPlant) {
       setIsEditingName(false);
+      return;
+    }
 
-      const res = await updatePlantNameAction(newPlant);
-      if (!res.success) {
-        alert('Failed to update plant name in database.');
-      }
-    } else {
-      setIsEditingName(false);
+    if (newPlant.length > 100) {
+      alert('Plant name must be between 1 and 100 characters.');
+      return;
+    }
+
+    const previousName = nurseryName;
+    setNurseryName(newPlant);
+    setIsEditingName(false);
+
+    const res = await updatePlantNameAction(newPlant);
+    if (!res.success) {
+      setNurseryName(previousName);
+      alert(res.error || 'Failed to update plant name in database.');
     }
   };
 
@@ -2744,6 +2738,7 @@ export default function DashboardPage() {
               >
                 <input
                   type="text"
+                  maxLength={100}
                   value={tempName}
                   onChange={(e) => setTempName(e.target.value)}
                   className="text-sm font-mono font-semibold px-2 py-1 border border-green-500 rounded focus:outline-none focus:ring-1 focus:ring-green-500 bg-white"
@@ -3151,8 +3146,8 @@ export default function DashboardPage() {
                   onClick={() => setIsLivePaused((prev) => !prev)}
                   title={
                     isLivePaused
-                      ? 'Resume 5m auto-refresh'
-                      : 'Pause 5m graph auto-refresh while inspecting'
+                      ? 'Resume 1m auto-refresh'
+                      : 'Pause 1m graph auto-refresh while inspecting'
                   }
                   className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
                     isLivePaused

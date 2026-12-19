@@ -30,35 +30,89 @@ export default function AuditLogPage() {
 
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const isFetchingRef = useRef(false);
+  const intervalIdRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopPollingRef = useRef(false);
 
   // Pagination state (5 items per page)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
+  const stopPolling = useCallback(() => {
+    stopPollingRef.current = true;
+    if (intervalIdRef.current !== null) {
+      clearInterval(intervalIdRef.current);
+      intervalIdRef.current = null;
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
-    if (isFetchingRef.current) return;
+    if (isFetchingRef.current || stopPollingRef.current) return;
     isFetchingRef.current = true;
     try {
       const res = await fetchAuditLogsAction();
       if (res.success) {
-        setAuditLogs(res.logs);
+        const profileMap = res.profiles || {};
+        const hydratedLogs: AuditLogItem[] = res.logs.map((log) => ({
+          id: log.id,
+          dateTime: log.dateTime,
+          role: log.role,
+          notification: log.notification,
+          category: log.category,
+          user: log.user,
+          email: log.email,
+          profile:
+            log.profileKey && Object.prototype.hasOwnProperty.call(profileMap, log.profileKey)
+              ? profileMap[log.profileKey]
+              : null,
+          initials: log.initials,
+          avatarBg: log.avatarBg,
+          rawDate: log.rawDate,
+        }));
+        setErrorMessage(null);
+        setAuditLogs(hydratedLogs);
+      } else {
+        setAuditLogs([]);
+        setErrorMessage(res.error || 'Unable to load audit logs.');
+        stopPolling();
       }
+    } catch {
+      setAuditLogs([]);
+      setErrorMessage('Unable to load audit logs.');
+      stopPolling();
     } finally {
       isFetchingRef.current = false;
       setIsLoading(false);
     }
-  }, []);
+  }, [stopPolling]);
 
   useEffect(() => {
+    stopPollingRef.current = false;
     loadData();
 
-    // Polling interval set to 3 seconds for updates
-    const intervalId = setInterval(() => {
-      loadData();
+    // Polling interval set to 3 seconds for updates (paused while tab is hidden)
+    intervalIdRef.current = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
     }, 3000);
 
-    return () => clearInterval(intervalId);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !stopPollingRef.current) {
+        loadData();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
+    };
   }, [loadData]);
 
   // Reset to page 1 whenever filters change
@@ -203,6 +257,12 @@ export default function AuditLogPage() {
                       Loading audit logs...
                     </td>
                   </tr>
+                ) : errorMessage ? (
+                  <tr>
+                    <td colSpan={4} className="py-12 text-center text-red-600 text-sm font-medium">
+                      {errorMessage}
+                    </td>
+                  </tr>
                 ) : currentLogs.length > 0 ? (
                   currentLogs.map((log) => (
                     <tr key={log.id} className="hover:bg-gray-50/60 transition-colors">
@@ -235,6 +295,7 @@ export default function AuditLogPage() {
                             <img
                               src={log.profile}
                               alt={log.user}
+                              referrerPolicy="no-referrer"
                               className="w-8 h-8 rounded-full object-cover border border-gray-200 shrink-0"
                             />
                           ) : (

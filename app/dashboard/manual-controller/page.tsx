@@ -529,7 +529,21 @@ export default function ManualControllerPage() {
       if (Array.isArray(parsed) && parsed.length > 0) {
         const cutoff = Date.now() - BUFFER_RETENTION_MS;
         const valid = parsed
-          .filter((item) => item && typeof item.timestamp === 'number' && item.timestamp >= cutoff)
+          .filter(
+            (item) =>
+              item &&
+              typeof item.timestamp === 'number' &&
+              Number.isFinite(item.timestamp) &&
+              item.timestamp >= cutoff &&
+              typeof item.temperature === 'number' &&
+              Number.isFinite(item.temperature) &&
+              typeof item.soil === 'number' &&
+              Number.isFinite(item.soil) &&
+              typeof item.sunlight === 'number' &&
+              Number.isFinite(item.sunlight) &&
+              typeof item.water_lvl === 'number' &&
+              Number.isFinite(item.water_lvl)
+          )
           .slice(-MAX_LIVE_BUFFER_POINTS);
         setLiveBuffer(valid);
       }
@@ -541,6 +555,10 @@ export default function ManualControllerPage() {
   const syncConnectedDevice = useCallback(async () => {
     try {
       const res = await getManualControllerDeviceAction();
+      if (res.error === 'Not authenticated') {
+        window.location.href = '/';
+        return;
+      }
       const connected = Boolean(res.hasConnectedDevice && res.activeDeviceId);
       setHasConnectedDevice(connected);
       setActiveDeviceId(res.activeDeviceId ?? null);
@@ -561,6 +579,11 @@ export default function ManualControllerPage() {
   const syncGlobalManualState = useCallback(async () => {
     const syncSeq = commandSeqRef.current;
     const res = await getGlobalManualStateAction();
+
+    if (res.error === 'Not authenticated') {
+      window.location.href = '/';
+      return;
+    }
 
     if (!res.success || syncSeq !== commandSeqRef.current) {
       return;
@@ -718,7 +741,7 @@ export default function ManualControllerPage() {
       )}%).`
     );
 
-    logCareActivityAction('Water pump turned OFF').then((res) => {
+    logCareActivityAction({ type: 'pump', state: false }).then((res) => {
       if (!res.success) {
         pendingPumpRef.current = null;
         if (res.error === 'Not authenticated' || res.lockExpired || res.lockedByOther) {
@@ -769,7 +792,7 @@ export default function ManualControllerPage() {
     setPumpState(newState);
     setIsUpdatingPump(true);
 
-    const res = await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
+    const res = await logCareActivityAction({ type: 'pump', state: newState });
     setIsUpdatingPump(false);
 
     if (!res.success) {
@@ -805,7 +828,7 @@ export default function ManualControllerPage() {
     pumpTimerRef.current = nextTimer;
     setPumpTimer(nextTimer);
 
-    const res = await logCareActivityAction(`Water pump timer adjusted to ${nextTimer} seconds`);
+    const res = await logCareActivityAction({ type: 'pump_timer', seconds: nextTimer });
     if (!res.success) {
       pendingTimerRef.current = null;
       if (!hasLiveActuatorTimerRef.current && res.actuatorState) {
@@ -840,7 +863,7 @@ export default function ManualControllerPage() {
     setShadeState(newState);
     setIsUpdatingShade(true);
 
-    const res = await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`);
+    const res = await logCareActivityAction({ type: 'shade', state: newState });
     setIsUpdatingShade(false);
 
     if (!res.success) {

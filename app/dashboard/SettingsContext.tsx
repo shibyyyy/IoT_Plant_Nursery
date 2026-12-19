@@ -31,8 +31,16 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [isLoaded, setIsLoaded] = useState(false);
 
   useEffect(() => {
+    let active = true;
     async function loadSettings() {
       const res = await fetchUserSettingsAction();
+      if (!active) return;
+
+      if ((res as any).unauthorized || res.error === 'Not authenticated') {
+        window.location.href = '/';
+        return;
+      }
+
       if (res.success && res.settings) {
         setReadingStyleState((res.settings.readStyle as ReadingStyle) || 'Statistical');
         setNotTempState(res.settings.notTemp ?? true);
@@ -43,42 +51,67 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       setIsLoaded(true);
     }
     loadSettings();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const setReadingStyle = async (style: ReadingStyle) => {
     setReadingStyleState(style);
-    await updateUserSettingsAction({ readStyle: style });
+    const res = await updateUserSettingsAction({ readStyle: style });
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      window.location.href = '/';
+    }
   };
 
   const setNotTemp = async (val: boolean) => {
     setNotTempState(val);
-    await updateUserSettingsAction({ notTemp: val });
+    const res = await updateUserSettingsAction({ notTemp: val });
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      window.location.href = '/';
+    }
   };
 
   const setNotSoil = async (val: boolean) => {
     setNotSoilState(val);
-    await updateUserSettingsAction({ notSoil: val });
+    const res = await updateUserSettingsAction({ notSoil: val });
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      window.location.href = '/';
+    }
   };
 
   const setNotRain = async (val: boolean) => {
     setNotRainState(val);
-    await updateUserSettingsAction({ notRain: val });
+    const res = await updateUserSettingsAction({ notRain: val });
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      window.location.href = '/';
+    }
   };
 
   const setNotTank = async (val: boolean) => {
     setNotTankState(val);
-    await updateUserSettingsAction({ notTank: val });
+    const res = await updateUserSettingsAction({ notTank: val });
+    if ((res as any).unauthorized || res.error === 'Not authenticated') {
+      window.location.href = '/';
+    }
   };
 
   return (
-    <SettingsContext.Provider value={{ 
-      readingStyle, setReadingStyle, 
-      notTemp, setNotTemp, 
-      notSoil, setNotSoil, 
-      notRain, setNotRain, 
-      notTank, setNotTank, 
-      isLoaded 
-    }}>
+    <SettingsContext.Provider
+      value={{
+        readingStyle,
+        setReadingStyle,
+        notTemp,
+        setNotTemp,
+        notSoil,
+        setNotSoil,
+        notRain,
+        setNotRain,
+        notTank,
+        setNotTank,
+        isLoaded,
+      }}
+    >
       {children}
     </SettingsContext.Provider>
   );
@@ -103,7 +136,7 @@ export function getDescriptiveTemperature(temp: number): string {
 export function getDescriptiveSoilMoisture(soil: number): string {
   if (soil < 30) return 'Kulang sa tubig';
   if (soil >= 30 && soil <= 70) return 'Sapat ang tubig';
-  return 'Sobra ang tubig'; 
+  return 'Sobra ang tubig';
 }
 
 export function getDescriptiveSunlight(hasSunlight: number): string {

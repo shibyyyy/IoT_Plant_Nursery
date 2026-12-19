@@ -12,9 +12,23 @@ import {
   requireAdmin,
   requireAuthenticatedUser,
 } from '../rbac';
+import {
+  DEVICE_COOKIE_NAME,
+  LEGACY_LAST_ACTIVE_COOKIE,
+  SESSION_COOKIE_NAME,
+  getCookieOptions,
+  sanitizeImageUrl,
+} from '../session';
 
+const MAX_USERS_ROWS = 200;
+const MAX_EMAIL_LENGTH = 254;
 const ALLOWED_ROLES = new Set(['admin', 'administrator', 'staff']);
 const ALLOWED_STATUSES = new Set(['active', 'deactivated', 'inactive']);
+const BLOCKED_PROMOTION_STATUSES = new Set(['deactivated', 'inactive', 'pending', 'rejected', 'deleted']);
+const EMAIL_REGEX = /^[^\s@<>"*%\\]+@[^\s@<>"*%\\]+\.[^\s@<>"*%\\]{2,}$/;
+const USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+
+const escapeIlikePattern = (value: string) => value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 
 const escapeHtml = (value: string) =>
   value
@@ -24,14 +38,56 @@ const escapeHtml = (value: string) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+const parsePositiveAccId = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+};
+
+const canonicalRole = (role: string) => (isAdminRole(role) ? 'Administrator' : 'Staff');
+const canonicalStatus = (status: string) => (isDeactivatedStatus(status) ? 'Deactivated' : 'Active');
+
+const getTrustedLoginUrl = () => {
+  const configured =
+    process.env.NEXT_PUBLIC_BASE_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '');
+
+  if (configured) {
+    const parsed = new URL(configured.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Invalid NEXT_PUBLIC_BASE_URL protocol.');
+    }
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+      throw new Error('NEXT_PUBLIC_BASE_URL must use https:// in production.');
+    }
+    return parsed.origin;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Missing NEXT_PUBLIC_BASE_URL or VERCEL_PROJECT_PRODUCTION_URL.');
+  }
+
+  return 'http://localhost:3000';
+};
+
 const getTransporter = () => {
   if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
     throw new Error('SMTP email service is not configured.');
   }
+  const smtpPort = Number(process.env.SMTP_PORT) || 587;
   return nodemailer.createTransport({
     host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT) || 587,
-    secure: Number(process.env.SMTP_PORT) === 465,
+    port: smtpPort,
+    secure: smtpPort === 465,
+    requireTLS: smtpPort !== 465,
+    tls: {
+      minVersion: 'TLSv1.2',
+    },
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
@@ -72,7 +128,7 @@ export async function fetchUsersDataAction(
           adminCount: 0,
           deactivatedCount: 0,
         },
-        error: auth.error,
+        error: auth.error || 'Unauthorized.',
       };
     }
 
@@ -81,7 +137,8 @@ export async function fetchUsersDataAction(
     const { data: users, error } = await supabase
       .from('UserAcc')
       .select('AccID, username, email, role, status, last_seen, profile')
-      .order('username', { ascending: true });
+      .order('username', { ascending: true })
+      .limit(MAX_USERS_ROWS);
 
     if (error || !users) {
       throw error || new Error('Failed to fetch users');
@@ -93,7 +150,7 @@ export async function fetchUsersDataAction(
     let adminCount = 0;
     let deactivatedCount = 0;
 
-    for (const u of users) {
+    const sanitizedUsers = users.map((u) => {
       const deactivated = isDeactivatedStatus(u.status);
 
       if (isAdminRole(u.role)) adminCount++;
@@ -106,24 +163,34 @@ export async function fetchUsersDataAction(
           onlineCount++;
         }
       }
-    }
 
-    const q = searchQuery.trim().toLowerCase();
-    const roleFilterLower = roleFilter.toLowerCase();
-    const statusFilterLower = statusFilter.toLowerCase();
+      return {
+        ...u,
+        profile: sanitizeImageUrl(u.profile),
+      };
+    });
 
-    const filteredUsers = users.filter((user) => {
+    const q = typeof searchQuery === 'string' ? searchQuery.trim().toLowerCase() : '';
+    const roleFilterStr = typeof roleFilter === 'string' ? roleFilter : 'All roles';
+    const statusFilterStr = typeof statusFilter === 'string' ? statusFilter : 'All statuses';
+    const roleFilterLower = roleFilterStr.toLowerCase();
+    const statusFilterLower = statusFilterStr.toLowerCase();
+
+    const filteredUsers = sanitizedUsers.filter((user) => {
       const matchesSearch =
         !q ||
         user.username?.toLowerCase().includes(q) ||
         user.email?.toLowerCase().includes(q);
 
       const matchesRole =
-        roleFilter === 'All roles' || user.role?.toLowerCase() === roleFilterLower;
+        roleFilterStr === 'All roles' ||
+        (roleFilterLower === 'administrator' || roleFilterLower === 'admin'
+          ? isAdminRole(user.role)
+          : user.role?.toLowerCase() === roleFilterLower);
 
       const isUserDeactivated = isDeactivatedStatus(user.status);
       const matchesStatus =
-        statusFilter === 'All statuses' ||
+        statusFilterStr === 'All statuses' ||
         (statusFilterLower === 'active' && !isUserDeactivated) ||
         (statusFilterLower === 'deactivated' && isUserDeactivated);
 
@@ -134,7 +201,7 @@ export async function fetchUsersDataAction(
       success: true,
       users: filteredUsers,
       metrics: {
-        totalAccounts: users.length,
+        totalAccounts: sanitizedUsers.length,
         activeCount,
         onlineCount,
         adminCount,
@@ -142,7 +209,7 @@ export async function fetchUsersDataAction(
       },
     };
   } catch (err: any) {
-    console.error('Error fetching users data:', err);
+    console.error('Error fetching users data:', err?.code || err?.message || 'Unknown error');
     return {
       success: false,
       users: [],
@@ -153,7 +220,7 @@ export async function fetchUsersDataAction(
         adminCount: 0,
         deactivatedCount: 0,
       },
-      error: err.message,
+      error: 'Failed to load users data.',
     };
   }
 }
@@ -164,14 +231,17 @@ export async function addUserAction(rawEmail: string) {
     return { error: auth.error };
   }
 
-  const email = rawEmail?.trim().toLowerCase();
+  if (typeof rawEmail !== 'string') {
+    return { error: 'Please enter a valid email address.' };
+  }
+
+  const email = rawEmail.trim().toLowerCase();
 
   if (!email) {
     return { error: 'Please enter an email address.' };
   }
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email)) {
+  if (email.length > MAX_EMAIL_LENGTH || !EMAIL_REGEX.test(email)) {
     return { error: 'Please enter a valid email address.' };
   }
 
@@ -181,27 +251,48 @@ export async function addUserAction(rawEmail: string) {
     return { error: 'Unable to generate username from the provided email.' };
   }
 
+  if (
+    baseCredential.length < 3 ||
+    baseCredential.length > 20 ||
+    !USERNAME_REGEX.test(baseCredential)
+  ) {
+    return {
+      error:
+        'Generated username must be 3-20 characters and contain only letters, numbers, dots, underscores, or hyphens.',
+    };
+  }
+
   try {
     const supabase = getSupabaseAdmin();
 
-    const { data: existingByEmail, error: emailLookupError } = await supabase
+    const { data: emailMatches, error: emailLookupError } = await supabase
       .from('UserAcc')
       .select('email')
-      .ilike('email', email)
-      .maybeSingle();
+      .ilike('email', escapeIlikePattern(email))
+      .limit(10);
 
     if (emailLookupError) throw emailLookupError;
+    const existingByEmail = Array.isArray(emailMatches)
+      ? emailMatches.some((row) => typeof row.email === 'string' && row.email.toLowerCase() === email)
+      : false;
     if (existingByEmail) {
       return { error: 'This email address is already registered.' };
     }
 
-    const { data: existingByUsername, error: usernameLookupError } = await supabase
+    const { data: usernameMatches, error: usernameLookupError } = await supabase
       .from('UserAcc')
       .select('username')
-      .ilike('username', baseCredential)
-      .maybeSingle();
+      .ilike('username', escapeIlikePattern(baseCredential))
+      .limit(10);
 
     if (usernameLookupError) throw usernameLookupError;
+    const existingByUsername = Array.isArray(usernameMatches)
+      ? usernameMatches.some(
+          (row) =>
+            typeof row.username === 'string' &&
+            row.username.toLowerCase() === baseCredential.toLowerCase()
+        )
+      : false;
     if (existingByUsername) {
       return {
         error: `The generated username "${baseCredential}" is already taken by another account.`,
@@ -224,8 +315,8 @@ export async function addUserAction(rawEmail: string) {
 
     if (settingError) throw settingError;
 
-    const salt = bcrypt.genSaltSync(10);
-    const hashedPassword = bcrypt.hashSync(baseCredential, salt);
+    const salt = await bcrypt.genSalt(12);
+    const hashedPassword = await bcrypt.hash(baseCredential, salt);
 
     const { data: insertedUser, error: insertError } = await supabase
       .from('UserAcc')
@@ -251,7 +342,7 @@ export async function addUserAction(rawEmail: string) {
 
     try {
       const transporter = getTransporter();
-      const rawLoginUrl = process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000';
+      const rawLoginUrl = getTrustedLoginUrl();
       const safeLoginUrl = escapeHtml(rawLoginUrl);
       const safeCredential = escapeHtml(baseCredential);
 
@@ -284,14 +375,22 @@ export async function addUserAction(rawEmail: string) {
       throw mailErr;
     }
 
+    await supabase.from('Audit').insert([
+      {
+        desc: `Admin created Staff account '${baseCredential}' (${email})`,
+        AccID: auth.user.AccID,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
     revalidatePath('/dashboard/user-roles');
     return {
       success: true,
       message: `Account created and credentials sent to ${email}.`,
     };
   } catch (err: any) {
-    console.error('Error adding user:', err);
-    return { error: err.message || 'Failed to create user account.' };
+    console.error('Error adding user:', err?.code || err?.message || 'Unknown error');
+    return { error: 'Failed to create user account.' };
   }
 }
 
@@ -301,52 +400,109 @@ export async function updateUserRoleAction(accId: any, newRole: string) {
     return { error: auth.error };
   }
 
-  if (!accId) {
-    return { error: 'Invalid account ID (undefined)' };
+  const parsedAccId = parsePositiveAccId(accId);
+  if (!parsedAccId) {
+    return { error: 'Invalid account ID.' };
   }
 
-  const normalizedRole = (newRole || '').trim().toLowerCase();
+  if (typeof newRole !== 'string') {
+    return { error: 'Invalid role specified.' };
+  }
+
+  const normalizedRole = newRole.trim().toLowerCase();
   if (!ALLOWED_ROLES.has(normalizedRole)) {
     return { error: 'Invalid role specified.' };
   }
+
+  const targetRole = canonicalRole(normalizedRole);
 
   try {
     const supabase = getSupabaseAdmin();
     const cookieStore = await cookies();
     let didDemoteSelf = false;
 
-    if (isAdminRole(newRole)) {
-      const { data: targetUser } = await supabase
-        .from('UserAcc')
-        .select('AccID, username')
-        .eq('AccID', accId)
-        .maybeSingle();
+    const { data: targetUser, error: lookupError } = await supabase
+      .from('UserAcc')
+      .select('AccID, username, role, status')
+      .eq('AccID', parsedAccId)
+      .maybeSingle();
 
-      if (targetUser && targetUser.AccID !== auth.user.AccID) {
-        const { error: demoteError } = await supabase
-          .from('UserAcc')
-          .update({ role: 'Staff' })
-          .eq('AccID', auth.user.AccID);
-
-        if (demoteError) throw demoteError;
-
-        cookieStore.delete('sproutly_session');
-        cookieStore.delete('sproutly_last_active');
-        didDemoteSelf = true;
-      }
+    if (lookupError) throw lookupError;
+    if (!targetUser) {
+      return { error: 'Target account not found.' };
     }
 
-    const { error } = await supabase
-      .from('UserAcc')
-      .update({ role: newRole.trim() })
-      .eq('AccID', accId);
+    const targetStatusLower =
+      typeof targetUser.status === 'string' && targetUser.status.trim()
+        ? targetUser.status.trim().toLowerCase()
+        : 'active';
 
-    if (error) throw error;
+    if (isAdminRole(targetRole) && BLOCKED_PROMOTION_STATUSES.has(targetStatusLower)) {
+      return { error: 'Only active accounts can be promoted to Administrator.' };
+    }
+
+    if (!isAdminRole(targetRole) && isAdminRole(targetUser.role)) {
+      return { error: 'Administrator accounts cannot be demoted directly.' };
+    }
+
+    if (isAdminRole(targetRole) && targetUser.AccID !== auth.user.AccID) {
+      // Promote target FIRST so a failed update never leaves zero administrators
+      const { error: promoteError } = await supabase
+        .from('UserAcc')
+        .update({ role: targetRole })
+        .eq('AccID', targetUser.AccID);
+
+      if (promoteError) throw promoteError;
+
+      const { error: demoteError } = await supabase
+        .from('UserAcc')
+        .update({ role: 'Staff', last_seen: null })
+        .eq('AccID', auth.user.AccID);
+
+      if (demoteError) {
+        // Attempt rollback if demotion fails
+        await supabase
+          .from('UserAcc')
+          .update({ role: targetUser.role || 'Staff' })
+          .eq('AccID', targetUser.AccID);
+        throw demoteError;
+      }
+
+      await supabase.from('Audit').insert([
+        {
+          desc: `Admin transferred Administrator role to '${targetUser.username}' and was demoted to Staff`,
+          AccID: auth.user.AccID,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+
+      const expiredOpts = getCookieOptions(0);
+      cookieStore.set({ name: SESSION_COOKIE_NAME, value: '', ...expiredOpts });
+      cookieStore.set({ name: LEGACY_LAST_ACTIVE_COOKIE, value: '', ...expiredOpts });
+      cookieStore.set({ name: DEVICE_COOKIE_NAME, value: '', ...expiredOpts });
+      didDemoteSelf = true;
+    } else {
+      const { error } = await supabase
+        .from('UserAcc')
+        .update({ role: targetRole })
+        .eq('AccID', targetUser.AccID);
+
+      if (error) throw error;
+
+      await supabase.from('Audit').insert([
+        {
+          desc: `Admin updated role for '${targetUser.username}' to '${targetRole}'`,
+          AccID: auth.user.AccID,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
+
     revalidatePath('/dashboard/user-roles');
     return { success: true, demoted: didDemoteSelf };
   } catch (err: any) {
-    console.error('Error updating role:', err);
-    return { error: err.message };
+    console.error('Error updating role:', err?.code || err?.message || 'Unknown error');
+    return { error: 'Failed to update user role.' };
   }
 }
 
@@ -356,30 +512,57 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
     return { error: auth.error };
   }
 
-  if (!accId) {
-    return { error: 'Invalid account ID (undefined)' };
+  const parsedAccId = parsePositiveAccId(accId);
+  if (!parsedAccId) {
+    return { error: 'Invalid account ID.' };
   }
 
-  const normalizedStatus = (newStatus || '').trim().toLowerCase();
+  if (typeof newStatus !== 'string') {
+    return { error: 'Invalid status specified.' };
+  }
+
+  const normalizedStatus = newStatus.trim().toLowerCase();
   if (!ALLOWED_STATUSES.has(normalizedStatus)) {
     return { error: 'Invalid status specified.' };
   }
 
+  const targetStatus = canonicalStatus(normalizedStatus);
+
   try {
     const supabase = getSupabaseAdmin();
-    const { data: targetUser } = await supabase
+    const { data: targetUser, error: lookupError } = await supabase
       .from('UserAcc')
-      .select('role, SettingID, status')
-      .eq('AccID', accId)
+      .select('AccID, username, role, SettingID, status')
+      .eq('AccID', parsedAccId)
       .maybeSingle();
 
-    if (targetUser && isAdminRole(targetUser.role) && isDeactivatedStatus(newStatus)) {
+    if (lookupError) throw lookupError;
+    if (!targetUser) {
+      return { error: 'Target account not found.' };
+    }
+
+    if (isAdminRole(targetUser.role) && isDeactivatedStatus(targetStatus)) {
       return { error: 'Administrator accounts cannot be deactivated.' };
     }
 
-    const updatePayload: any = { status: newStatus.trim() };
+    const currentStatusLower =
+      typeof targetUser.status === 'string' && targetUser.status.trim()
+        ? targetUser.status.trim().toLowerCase()
+        : 'active';
 
-    if (normalizedStatus === 'active' && (!targetUser || !targetUser.SettingID)) {
+    if (
+      targetStatus === 'Active' &&
+      ['pending', 'rejected', 'deleted'].includes(currentStatusLower)
+    ) {
+      return { error: 'This account status cannot be changed here.' };
+    }
+
+    const updatePayload: Record<string, any> = { status: targetStatus };
+    if (isDeactivatedStatus(targetStatus)) {
+      updatePayload.last_seen = null;
+    }
+
+    if (targetStatus === 'Active' && !targetUser.SettingID) {
       const { data: newSetting, error: settingError } = await supabase
         .from('UserSettings')
         .insert([
@@ -395,7 +578,10 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
         .single();
 
       if (settingError) {
-        console.error('Error creating user settings on activation:', settingError);
+        console.error(
+          'Error creating user settings on activation:',
+          settingError.code || settingError.message
+        );
       } else if (newSetting) {
         updatePayload.SettingID = newSetting.SettingID;
       }
@@ -404,13 +590,22 @@ export async function updateUserStatusAction(accId: any, newStatus: string) {
     const { error } = await supabase
       .from('UserAcc')
       .update(updatePayload)
-      .eq('AccID', accId);
+      .eq('AccID', targetUser.AccID);
 
     if (error) throw error;
+
+    await supabase.from('Audit').insert([
+      {
+        desc: `Admin changed account status for '${targetUser.username}' to '${targetStatus}'`,
+        AccID: auth.user.AccID,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
     revalidatePath('/dashboard/user-roles');
     return { success: true };
   } catch (err: any) {
-    console.error('Error updating status:', err);
-    return { error: err.message };
+    console.error('Error updating status:', err?.code || err?.message || 'Unknown error');
+    return { error: 'Failed to update account status.' };
   }
 }

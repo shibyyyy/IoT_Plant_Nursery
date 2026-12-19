@@ -33,6 +33,7 @@ export default function ProfileSettingsPage() {
   const [role, setRole] = useState('Staff');
   const [profileUrl, setProfileUrl] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [isEditing, setIsEditing] = useState(false);
   const [tempEmail, setTempEmail] = useState('');
@@ -159,6 +160,12 @@ export default function ProfileSettingsPage() {
         setProfileUrl(result.data.profile || null);
         setTempUsername(result.data.username);
         setTempEmail(result.data.email);
+        setLoadError(null);
+      } else if (result.error === 'Not authenticated') {
+        window.location.href = '/';
+        return;
+      } else {
+        setLoadError(result.error || 'Failed to load profile data.');
       }
       setIsLoading(false);
     }
@@ -339,7 +346,7 @@ export default function ProfileSettingsPage() {
       return;
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
+    const emailRegex = /^[^\s@<>"*%\\]+@[^\s@<>"*%\\]+\.[a-zA-Z]{2,}$/;
     if (!emailRegex.test(trimmed)) {
       setEmailError('Please enter a valid email address (e.g., name@example.com).');
       return;
@@ -730,6 +737,14 @@ export default function ProfileSettingsPage() {
     );
   }
 
+  if (loadError) {
+    return (
+      <main className="p-4 sm:p-8 flex-1 flex items-center justify-center">
+        <p className="text-red-600 font-medium text-sm">{loadError}</p>
+      </main>
+    );
+  }
+
   return (
     <main className="p-4 sm:p-8 flex-1 overflow-y-auto">
       <div className="mb-6 sm:mb-8">
@@ -802,7 +817,12 @@ export default function ProfileSettingsPage() {
             <div className="flex items-center space-x-4 sm:space-x-6 mb-6 sm:mb-8">
               <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#8ceb8c] text-green-900 flex items-center justify-center text-lg sm:text-xl font-bold shrink-0 shadow-inner overflow-hidden">
                 {profileUrl ? (
-                  <img src={profileUrl} alt="Profile" className="w-full h-full object-cover" />
+                  <img
+                    src={profileUrl}
+                    alt="Profile"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
                 ) : username ? (
                   username.substring(0, 2).toUpperCase()
                 ) : (

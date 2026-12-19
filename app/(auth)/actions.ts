@@ -1,32 +1,38 @@
 // app/(auth)/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
 import bcrypt from 'bcryptjs';
 import { redirect } from 'next/navigation';
-import { cookies, headers } from 'next/headers';
+import { cookies } from 'next/headers';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
+import { getSupabaseAdmin } from '../dashboard/rbac';
+import {
+  DEVICE_COOKIE_NAME,
+  LEGACY_LAST_ACTIVE_COOKIE,
+  SESSION_COOKIE_NAME,
+  SESSION_IDLE_TIMEOUT_SECONDS,
+  createSessionToken,
+  decodeVerifiedSessionIgnoringExpiry,
+  getCookieOptions,
+} from '../dashboard/session';
 
-const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60;
 const MAX_LOGIN_ATTEMPTS = 3;
 const LOGIN_LOCKDOWN_SECONDS = 30;
 const LOGIN_LOCKDOWN_MS = LOGIN_LOCKDOWN_SECONDS * 1000;
 const LOGIN_GUARD_COOKIE = 'sproutly_login_guard';
+const MAX_IDENTIFIER_LENGTH = 254;
+const MAX_PASSWORD_LENGTH = 128;
+const RESET_TOKEN_REGEX = /^[a-f0-9]{64}$/i;
+const BCRYPT_PREFIX_REGEX = /^\$2[aby]\$/;
+const BLOCKED_STATUSES = ['deactivated', 'inactive', 'pending', 'rejected', 'deleted'];
+const GENERIC_FORGOT_PASSWORD_MESSAGE =
+  'If an active account matches that email, password reset instructions have been sent.';
 
 interface LoginGuardPayload {
   attempts: number;
   lockedUntil: number | null;
 }
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-const supabaseKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-  '';
-
-const supabase = createClient(supabaseUrl, supabaseKey);
 
 // Configure the Gmail SMTP Transporter
 const smtpPort = Number(process.env.SMTP_PORT) || 587;
@@ -34,46 +40,100 @@ const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
   port: smtpPort,
   secure: smtpPort === 465, // true for port 465, false for 587
+  requireTLS: smtpPort !== 465,
+  tls: {
+    minVersion: 'TLSv1.2',
+  },
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
   },
 });
 
+let dummyPasswordHashPromise: Promise<string> | null = null;
+function getDummyPasswordHash(): Promise<string> {
+  if (!dummyPasswordHashPromise) {
+    dummyPasswordHashPromise = bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+  }
+  return dummyPasswordHashPromise;
+}
+
+function escapeIlikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function hashResetToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function getTrustedBaseUrl(): string {
+  const configured =
+    process.env.NEXT_PUBLIC_BASE_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '');
+
+  if (configured) {
+    const parsed = new URL(configured.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Invalid NEXT_PUBLIC_BASE_URL protocol.');
+    }
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+      throw new Error('NEXT_PUBLIC_BASE_URL must use https:// in production.');
+    }
+    return parsed.origin;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Missing NEXT_PUBLIC_BASE_URL or VERCEL_PROJECT_PRODUCTION_URL.');
+  }
+
+  return 'http://localhost:3000';
+}
+
 function getLoginGuardSecret(): string {
-  return (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'sproutly-login-guard-secret'
-  );
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (!secret || secret.length < 32) {
+    throw new Error('Missing or weak SESSION_SECRET environment variable (minimum 32 characters).');
+  }
+  return secret;
 }
 
 function signLoginGuard(payload: LoginGuardPayload): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto
     .createHmac('sha256', getLoginGuardSecret())
-    .update(encoded)
+    .update(`login-guard:${encoded}`)
     .digest('base64url');
   return `${encoded}.${sig}`;
 }
 
 function parseLoginGuard(rawValue?: string): LoginGuardPayload {
   if (!rawValue) return { attempts: 0, lockedUntil: null };
-  const [encoded, sig] = rawValue.split('.');
-  if (!encoded || !sig) return { attempts: 0, lockedUntil: null };
+  const parts = rawValue.split('.');
+  if (parts.length !== 2) return { attempts: 0, lockedUntil: null };
+
+  const [encoded, sig] = parts;
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded) || !/^[A-Za-z0-9_-]+$/.test(sig)) {
+    return { attempts: 0, lockedUntil: null };
+  }
 
   const expectedSig = crypto
     .createHmac('sha256', getLoginGuardSecret())
-    .update(encoded)
+    .update(`login-guard:${encoded}`)
     .digest('base64url');
 
-  if (sig !== expectedSig) {
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return { attempts: 0, lockedUntil: null };
   }
 
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-    const attempts = Number.isFinite(parsed?.attempts) ? Math.max(0, Number(parsed.attempts)) : 0;
+    const attempts = Number.isFinite(parsed?.attempts)
+      ? Math.min(1000, Math.max(0, Math.floor(Number(parsed.attempts))))
+      : 0;
     const lockedUntil =
       typeof parsed?.lockedUntil === 'number' && Number.isFinite(parsed.lockedUntil)
         ? parsed.lockedUntil
@@ -91,11 +151,15 @@ async function setLoginGuardCookie(
   cookieStore.set({
     name: LOGIN_GUARD_COOKIE,
     value: signLoginGuard(payload),
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-    maxAge: 15 * 60,
+    ...getCookieOptions(15 * 60),
+  });
+}
+
+function clearLoginGuardCookie(cookieStore: Awaited<ReturnType<typeof cookies>>) {
+  cookieStore.set({
+    name: LOGIN_GUARD_COOKIE,
+    value: '',
+    ...getCookieOptions(0),
   });
 }
 
@@ -111,7 +175,7 @@ export async function getLoginLockStatusAction() {
   }
 
   if (guard.lockedUntil && Date.now() >= guard.lockedUntil) {
-    cookieStore.delete(LOGIN_GUARD_COOKIE);
+    clearLoginGuardCookie(cookieStore);
   }
 
   return {
@@ -121,10 +185,10 @@ export async function getLoginLockStatusAction() {
 }
 
 export async function loginAction(prevState: any, formData: FormData) {
-  const rawIdentifier =
-    ((formData.get('identifier') ?? formData.get('username')) as string) || '';
-  const identifier = rawIdentifier.trim();
-  const password = formData.get('password') as string;
+  const rawIdentifier = formData.get('identifier') ?? formData.get('username');
+  const identifier = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : '';
+  const rawPassword = formData.get('password');
+  const password = typeof rawPassword === 'string' ? rawPassword : '';
 
   const cookieStore = await cookies();
   let guard = parseLoginGuard(cookieStore.get(LOGIN_GUARD_COOKIE)?.value);
@@ -142,7 +206,7 @@ export async function loginAction(prevState: any, formData: FormData) {
   // Clear expired lockdown so the user starts fresh after 30 seconds
   if (guard.lockedUntil && Date.now() >= guard.lockedUntil) {
     guard = { attempts: 0, lockedUntil: null };
-    cookieStore.delete(LOGIN_GUARD_COOKIE);
+    clearLoginGuardCookie(cookieStore);
   }
 
   if (!identifier || !password) {
@@ -188,36 +252,56 @@ export async function loginAction(prevState: any, formData: FormData) {
     };
   };
 
+  if (
+    identifier.length > MAX_IDENTIFIER_LENGTH ||
+    password.length > MAX_PASSWORD_LENGTH ||
+    identifier.includes('*') ||
+    identifier.includes('%') ||
+    identifier.includes('\\')
+  ) {
+    await bcrypt.compare(password.slice(0, MAX_PASSWORD_LENGTH), await getDummyPasswordHash());
+    return await recordFailedAttempt();
+  }
+
   try {
+    const supabase = getSupabaseAdmin();
     const primaryColumn = identifier.includes('@') ? 'email' : 'username';
     const secondaryColumn = identifier.includes('@') ? 'username' : 'email';
+    const escapedIdentifier = escapeIlikePattern(identifier);
+    const lowerIdentifier = identifier.toLowerCase();
 
     let { data: user, error } = await supabase
       .from('UserAcc')
-      .select('*')
-      .ilike(primaryColumn, identifier)
+      .select('AccID, username, email, password, status')
+      .ilike(primaryColumn, escapedIdentifier)
       .maybeSingle();
 
     if (!error && !user) {
       const fallback = await supabase
         .from('UserAcc')
-        .select('*')
-        .ilike(secondaryColumn, identifier)
+        .select('AccID, username, email, password, status')
+        .ilike(secondaryColumn, escapedIdentifier)
         .maybeSingle();
       user = fallback.data;
       error = fallback.error;
     }
 
-    if (error || !user) {
-      console.error('Login user lookup failed:', error);
+    const matchesExact =
+      !!user &&
+      (user.username?.toLowerCase() === lowerIdentifier ||
+        user.email?.toLowerCase() === lowerIdentifier);
+
+    if (error || !user || !matchesExact) {
+      if (error) console.error('Login user lookup failed:', error.code || error.message);
+      await bcrypt.compare(password, await getDummyPasswordHash());
       return await recordFailedAttempt();
     }
 
     let isPasswordValid = false;
-    if (user.password && (user.password.startsWith('$2a$') || user.password.startsWith('$2b$'))) {
-      isPasswordValid = bcrypt.compareSync(password, user.password);
+    if (typeof user.password === 'string' && BCRYPT_PREFIX_REGEX.test(user.password)) {
+      isPasswordValid = await bcrypt.compare(password, user.password);
     } else {
-      isPasswordValid = user.password === password;
+      await bcrypt.compare(password, await getDummyPasswordHash());
     }
 
     if (!isPasswordValid) {
@@ -241,7 +325,7 @@ export async function loginAction(prevState: any, formData: FormData) {
         failedAttempts: guard.attempts,
       };
     }
-    if (accountStatus === 'rejected') {
+    if (accountStatus === 'rejected' || accountStatus === 'deleted') {
       return {
         error: 'Account registration rejected, contact the Admin.',
         identifier,
@@ -250,36 +334,19 @@ export async function loginAction(prevState: any, formData: FormData) {
       };
     }
 
-    // Clear failed attempt tracker and any stale device link on fresh login
-    cookieStore.delete(LOGIN_GUARD_COOKIE);
-    cookieStore.delete('sproutly_connected_device');
-    cookieStore.set({
-      name: 'sproutly_connected_device',
-      value: '',
-      httpOnly: false,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      path: '/',
-      maxAge: 0,
-    });
+    // Clear failed attempt tracker and any stale device/legacy cookies on fresh login
+    clearLoginGuardCookie(cookieStore);
+    const expiredOpts = getCookieOptions(0);
+    cookieStore.set({ name: DEVICE_COOKIE_NAME, value: '', ...expiredOpts });
+    cookieStore.set({ name: LEGACY_LAST_ACTIVE_COOKIE, value: '', ...expiredOpts });
 
     cookieStore.set({
-      name: 'sproutly_session',
-      value: user.username.trim(),
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      path: '/',
-      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
-    });
-    cookieStore.set({
-      name: 'sproutly_last_active',
-      value: String(Date.now()),
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      path: '/',
-      maxAge: SESSION_IDLE_TIMEOUT_SECONDS,
+      name: SESSION_COOKIE_NAME,
+      value: createSessionToken({
+        accId: user.AccID,
+        username: user.username.trim(),
+      }),
+      ...getCookieOptions(SESSION_IDLE_TIMEOUT_SECONDS),
     });
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
@@ -297,101 +364,78 @@ export async function loginAction(prevState: any, formData: FormData) {
 
 export async function logoutAction() {
   const cookieStore = await cookies();
-  const sessionUsername = cookieStore.get('sproutly_session')?.value;
+  const session = decodeVerifiedSessionIgnoringExpiry(
+    cookieStore.get(SESSION_COOKIE_NAME)?.value
+  );
 
-  if (sessionUsername) {
+  if (session) {
     try {
-      await supabase.from('UserAcc').update({ last_seen: null }).eq('username', sessionUsername);
+      const supabase = getSupabaseAdmin();
+      await supabase.from('UserAcc').update({ last_seen: null }).eq('AccID', session.accId);
     } catch (err) {
       console.error('Error clearing last_seen on logout:', err);
     }
   }
 
-  cookieStore.delete('sproutly_session');
-  cookieStore.delete('sproutly_last_active');
-  cookieStore.delete('sproutly_connected_device');
-  cookieStore.set({
-    name: 'sproutly_connected_device',
-    value: '',
-    httpOnly: false,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-    maxAge: 0,
-  });
+  const expiredOpts = getCookieOptions(0);
+  cookieStore.set({ name: SESSION_COOKIE_NAME, value: '', ...expiredOpts });
+  cookieStore.set({ name: LEGACY_LAST_ACTIVE_COOKIE, value: '', ...expiredOpts });
+  cookieStore.set({ name: DEVICE_COOKIE_NAME, value: '', ...expiredOpts });
 
   redirect('/');
 }
 
 export async function forgotPasswordAction(prevState: any, formData: FormData) {
-  const email = (formData.get('email') as string)?.trim();
-
-  if (!email) {
-    return { error: 'Please enter your email address.', email: '' };
-  }
+  const rawEmail = formData.get('email');
+  const email = typeof rawEmail === 'string' ? rawEmail.trim() : '';
 
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-  if (!emailRegex.test(email)) {
-    return { error: 'Please enter a valid email address.', email };
+  if (!email || email.length > MAX_IDENTIFIER_LENGTH || !emailRegex.test(email)) {
+    return {
+      success: true,
+      message: GENERIC_FORGOT_PASSWORD_MESSAGE,
+    };
   }
 
   try {
+    const supabase = getSupabaseAdmin();
+
     // 1. Check if the email exists in UserAcc
     const { data: user, error } = await supabase
       .from('UserAcc')
       .select('AccID, email, status')
-      .ilike('email', email)
+      .ilike('email', escapeIlikePattern(email))
       .maybeSingle();
 
     if (error) {
+      console.error('Forgot password lookup error:', error.code || error.message);
       return { error: 'An unexpected error occurred. Please try again.', email };
     }
 
-    if (!user) {
-      return { error: 'Account does not exist.', email };
-    }
+    const matchesExact = !!user && user.email?.toLowerCase() === email.toLowerCase();
+    const accountStatus = user?.status ? user.status.toLowerCase() : 'active';
 
-    // 2. Check if account is restricted
-    const accountStatus = user.status ? user.status.toLowerCase() : 'active';
-
-    if (accountStatus === 'pending') {
-      return { error: 'This account is under review.', email };
-    }
-    if (accountStatus === 'deactivated' || accountStatus === 'inactive') {
-      return { error: 'This account is deactivated.', email };
-    }
-    if (['rejected', 'deleted'].includes(accountStatus)) {
-      return { error: 'Account does not exist.', email };
+    // 2. Return the same message for missing or restricted accounts to prevent enumeration
+    if (!user || !matchesExact || BLOCKED_STATUSES.includes(accountStatus)) {
+      return {
+        success: true,
+        message: GENERIC_FORGOT_PASSWORD_MESSAGE,
+      };
     }
 
     const resetToken = crypto.randomBytes(32).toString('hex');
+    const resetTokenHash = hashResetToken(resetToken);
     const expiry = new Date(Date.now() + 3600000).toISOString();
 
     const { error: updateError } = await supabase
       .from('UserAcc')
-      .update({ reset_token: resetToken, reset_token_expiry: expiry })
+      .update({ reset_token: resetTokenHash, reset_token_expiry: expiry })
       .eq('AccID', user.AccID);
 
     if (updateError) throw updateError;
 
-    // Resolve active host/protocol dynamically for Vercel, custom domains, and localhost
-    const headersList = await headers();
-    const host = headersList.get('x-forwarded-host') || headersList.get('host');
-    const isLocalHost =
-      host?.includes('localhost') ||
-      host?.startsWith('127.') ||
-      host?.startsWith('192.168.') ||
-      host?.startsWith('172.');
-    const proto = headersList.get('x-forwarded-proto') || (isLocalHost ? 'http' : 'https');
-
-    const baseUrl = host
-      ? `${proto}://${host}`
-      : process.env.NEXT_PUBLIC_BASE_URL ||
-        (process.env.VERCEL_PROJECT_PRODUCTION_URL
-          ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
-          : 'http://localhost:3000');
-
-    const resetLink = `${baseUrl}/reset-password?token=${resetToken}`;
+    const baseUrl = getTrustedBaseUrl();
+    const resetLink = `${baseUrl}/reset-password?token=${encodeURIComponent(resetToken)}`;
 
     // Send the email via Gmail SMTP
     await transporter.sendMail({
@@ -413,20 +457,26 @@ export async function forgotPasswordAction(prevState: any, formData: FormData) {
 
     return {
       success: true,
-      message: 'Password reset instructions have been sent to your email.',
+      message: GENERIC_FORGOT_PASSWORD_MESSAGE,
     };
   } catch (err: any) {
-    console.error('Forgot password error:', err);
+    console.error('Forgot password error:', err?.code || err?.message || 'Unknown error');
     return { error: 'An unexpected error occurred. Please try again.', email };
   }
 }
 
 export async function resetPasswordAction(prevState: any, formData: FormData) {
-  const token = formData.get('token') as string;
-  const password = formData.get('password') as string;
-  const confirmPassword = formData.get('confirmPassword') as string;
+  const rawToken = formData.get('token');
+  const rawPassword = formData.get('password');
+  const rawConfirmPassword = formData.get('confirmPassword');
 
-  if (!token) return { error: 'Invalid or missing reset token.' };
+  const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+  const password = typeof rawPassword === 'string' ? rawPassword : '';
+  const confirmPassword = typeof rawConfirmPassword === 'string' ? rawConfirmPassword : '';
+
+  if (!token || !RESET_TOKEN_REGEX.test(token)) {
+    return { error: 'Invalid or missing reset token.' };
+  }
   if (!password || !confirmPassword) return { error: 'Please fill in all fields.' };
   if (password !== confirmPassword) return { error: 'Passwords do not match.' };
   if (password.length < 8 || password.length > 64) {
@@ -434,13 +484,21 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
   }
 
   try {
+    const supabase = getSupabaseAdmin();
+    const tokenHash = hashResetToken(token);
+
     const { data: user, error } = await supabase
       .from('UserAcc')
-      .select('AccID, password, reset_token_expiry')
-      .eq('reset_token', token)
+      .select('AccID, password, status, reset_token_expiry')
+      .eq('reset_token', tokenHash)
       .maybeSingle();
 
     if (error || !user) return { error: 'Invalid or expired reset token.' };
+
+    const accountStatus = user.status ? user.status.toLowerCase() : 'active';
+    if (BLOCKED_STATUSES.includes(accountStatus)) {
+      return { error: 'Invalid or expired reset token.' };
+    }
 
     if (!user.reset_token_expiry || new Date(user.reset_token_expiry).getTime() < Date.now()) {
       return { error: 'This reset link has expired. Please request a new one.' };
@@ -448,10 +506,8 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
 
     // Prevent reusing the currently stored password
     let isSamePassword = false;
-    if (user.password && (user.password.startsWith('$2a$') || user.password.startsWith('$2b$'))) {
-      isSamePassword = bcrypt.compareSync(password, user.password);
-    } else {
-      isSamePassword = user.password === password;
+    if (typeof user.password === 'string' && BCRYPT_PREFIX_REGEX.test(user.password)) {
+      isSamePassword = await bcrypt.compare(password, user.password);
     }
 
     if (isSamePassword) {
@@ -461,19 +517,23 @@ export async function resetPasswordAction(prevState: any, formData: FormData) {
       };
     }
 
-    const salt = bcrypt.genSaltSync(10);
-    const hashedPassword = bcrypt.hashSync(password, salt);
+    const salt = await bcrypt.genSalt(12);
+    const hashedPassword = await bcrypt.hash(password, salt);
 
-    const { error: updateError } = await supabase
+    const { data: updatedUser, error: updateError } = await supabase
       .from('UserAcc')
       .update({
         password: hashedPassword,
         reset_token: null,
         reset_token_expiry: null,
       })
-      .eq('AccID', user.AccID);
+      .eq('AccID', user.AccID)
+      .eq('reset_token', tokenHash)
+      .select('AccID')
+      .maybeSingle();
 
     if (updateError) throw updateError;
+    if (!updatedUser) return { error: 'Invalid or expired reset token.' };
   } catch (err: any) {
     if (err.message === 'NEXT_REDIRECT' || err.digest?.startsWith('NEXT_REDIRECT')) throw err;
     console.error('Reset password error:', err);

@@ -37,15 +37,27 @@ export default function NotificationsPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const isClearingRef = useRef(false);
   const pendingReadIdsRef = useRef<Set<number>>(new Set());
+  const intervalIdRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isRedirectingRef = useRef(false);
 
   // Pagination state (5 items per page)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 5;
 
   const loadData = useCallback(async () => {
-    if (isClearingRef.current) return;
+    if (isClearingRef.current || isRedirectingRef.current) return;
     const res = await fetchNotificationsAction();
-    if (isClearingRef.current) return;
+    if (isClearingRef.current || isRedirectingRef.current) return;
+
+    if (res.error === 'Not authenticated') {
+      isRedirectingRef.current = true;
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
+      window.location.href = '/';
+      return;
+    }
 
     if (res.notifications) {
       const pendingIds = pendingReadIdsRef.current;
@@ -62,11 +74,16 @@ export default function NotificationsPage() {
     loadData();
 
     // Polling interval set to 10 seconds for stability
-    const intervalId = setInterval(() => {
+    intervalIdRef.current = setInterval(() => {
       loadData();
     }, 10000);
 
-    return () => clearInterval(intervalId);
+    return () => {
+      if (intervalIdRef.current !== null) {
+        clearInterval(intervalIdRef.current);
+        intervalIdRef.current = null;
+      }
+    };
   }, [loadData]);
 
   // Reset to page 1 whenever filters change
@@ -221,6 +238,7 @@ export default function NotificationsPage() {
             </span>
             <input
               type="text"
+              maxLength={200}
               placeholder="Search notifications..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}

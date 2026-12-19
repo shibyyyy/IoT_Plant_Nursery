@@ -1,13 +1,11 @@
 // app/dashboard/manual-controller/actions.ts
 'use server';
 
-import { createClient } from '@supabase/supabase-js';
-import { cookies } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { getSavedEsp32LinkAction } from '../actions';
+import { getSupabaseAdmin, requireAuthenticatedUser } from '../rbac';
 
 const MANUAL_LOCK_TIMEOUT_SECONDS = 100;
-const MAX_ACTIVITY_DESC_LENGTH = 200;
 const DEFAULT_PUMP_TIMER_SECONDS = 30;
 const CAREACT_SYNC_LIMIT = 100;
 
@@ -30,6 +28,11 @@ export interface ActuatorState {
   updatedAt: string | null;
 }
 
+export type ManualCareCommand =
+  | { type: 'pump'; state: boolean }
+  | { type: 'shade'; state: boolean }
+  | { type: 'pump_timer'; seconds: number };
+
 const DEFAULT_ACTUATOR_STATE: ActuatorState = {
   pumpState: false,
   shadeState: false,
@@ -38,34 +41,29 @@ const DEFAULT_ACTUATOR_STATE: ActuatorState = {
   updatedAt: null,
 };
 
-const getSupabase = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  if (!supabaseUrl || !supabaseKey) {
-    throw new Error('Missing Supabase server configuration.');
+function formatCareCommandDescription(command: ManualCareCommand): string | null {
+  if (!command || typeof command !== 'object') return null;
+
+  if (command.type === 'pump' && typeof command.state === 'boolean') {
+    return `Water pump turned ${command.state ? 'ON' : 'OFF'}`;
   }
-  return createClient(supabaseUrl, supabaseKey);
-};
 
-async function getLoggedInAccID(): Promise<number | null> {
-  try {
-    const cookieStore = await cookies();
-    const sessionUsername = cookieStore.get('sproutly_session')?.value?.trim();
-    if (!sessionUsername) return null;
-
-    const supabase = getSupabase();
-    const { data, error } = await supabase
-      .from('UserAcc')
-      .select('AccID')
-      .ilike('username', sessionUsername)
-      .maybeSingle();
-
-    if (error || !data) return null;
-    return data.AccID;
-  } catch (err) {
-    console.error('Error resolving session AccID:', err);
-    return null;
+  if (command.type === 'shade' && typeof command.state === 'boolean') {
+    return `Sun shade set to ${command.state ? 'RUNNING' : 'CLOSED'}`;
   }
+
+  if (
+    command.type === 'pump_timer' &&
+    typeof command.seconds === 'number' &&
+    Number.isFinite(command.seconds)
+  ) {
+    const rounded = Math.round(command.seconds);
+    if (rounded >= 0 && rounded <= 60) {
+      return `Water pump timer adjusted to ${rounded} seconds`;
+    }
+  }
+
+  return null;
 }
 
 async function getActiveDeviceId(): Promise<string | null> {
@@ -76,14 +74,14 @@ async function getActiveDeviceId(): Promise<string | null> {
       return null;
     }
     return deviceId;
-  } catch (err) {
-    console.error('Error resolving active device_id:', err);
+  } catch (err: any) {
+    console.error('Error resolving active device_id:', err?.code || err?.message || 'Unknown error');
     return null;
   }
 }
 
 async function resolveCurrentActuatorState(
-  supabase: ReturnType<typeof getSupabase>,
+  supabase: ReturnType<typeof getSupabaseAdmin>,
   activeDeviceId: string | null
 ): Promise<ActuatorState> {
   if (!activeDeviceId) {
@@ -99,7 +97,10 @@ async function resolveCurrentActuatorState(
 
   if (error || !Array.isArray(data) || data.length === 0) {
     if (error) {
-      console.error('Error resolving actuator state from CareAct:', error);
+      console.error(
+        'Error resolving actuator state from CareAct:',
+        error.code || error.message || 'Unknown error'
+      );
     }
     return { ...DEFAULT_ACTUATOR_STATE };
   }
@@ -197,6 +198,17 @@ async function resolveCurrentActuatorState(
 
 export async function getManualControllerDeviceAction() {
   try {
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) {
+      return {
+        success: false,
+        hasConnectedDevice: false,
+        activeDeviceId: null,
+        activeDeviceName: null,
+        error: 'Not authenticated',
+      };
+    }
+
     const savedRes = await getSavedEsp32LinkAction();
     const savedDevice = savedRes?.success ? savedRes.savedDevice ?? null : null;
     const activeDeviceId = savedDevice?.deviceId ?? null;
@@ -207,8 +219,11 @@ export async function getManualControllerDeviceAction() {
       activeDeviceId,
       activeDeviceName: savedDevice?.name ?? activeDeviceId,
     };
-  } catch (err) {
-    console.error('Error checking connected ESP32 device:', err);
+  } catch (err: any) {
+    console.error(
+      'Error checking connected ESP32 device:',
+      err?.code || err?.message || 'Unknown error'
+    );
     return {
       success: false,
       hasConnectedDevice: false,
@@ -220,9 +235,22 @@ export async function getManualControllerDeviceAction() {
 
 export async function getGlobalManualStateAction() {
   try {
-    const supabase = getSupabase();
-    const [currentAccID, activeDeviceId, activeHoldersRes] = await Promise.all([
-      getLoggedInAccID(),
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) {
+      return {
+        success: false,
+        isManualActive: false,
+        holderAccID: null,
+        holderUsername: null,
+        currentAccID: null,
+        actuatorState: null,
+        error: 'Not authenticated',
+      };
+    }
+
+    const currentAccID = auth.user.AccID;
+    const supabase = getSupabaseAdmin();
+    const [activeDeviceId, activeHoldersRes] = await Promise.all([
       getActiveDeviceId(),
       supabase
         .from('UserAcc')
@@ -260,8 +288,7 @@ export async function getGlobalManualStateAction() {
         .update({ is_global_manual: false, manual_updated_at: null })
         .in('AccID', holderIds);
 
-      const timeoutDesc =
-        'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
+      const timeoutDesc = `System automatically reverted to Automatic control due to ${MANUAL_LOCK_TIMEOUT_SECONDS}s timeout (Equipment reset to OFF)`;
       const nowIso = new Date(nowMs).toISOString();
 
       if (activeDeviceId) {
@@ -305,7 +332,10 @@ export async function getGlobalManualStateAction() {
       actuatorState,
     };
   } catch (err: any) {
-    console.error('Error fetching global manual state:', err);
+    console.error(
+      'Error fetching global manual state:',
+      err?.code || err?.message || 'Unknown error'
+    );
     return {
       success: false,
       isManualActive: false,
@@ -319,10 +349,11 @@ export async function getGlobalManualStateAction() {
 
 export async function handleModeToggleAction(isManual: boolean) {
   try {
-    const accID = await getLoggedInAccID();
-    if (!accID) return { success: false, error: 'Not authenticated' };
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) return { success: false, error: 'Not authenticated' };
 
-    const supabase = getSupabase();
+    const accID = auth.user.AccID;
+    const supabase = getSupabaseAdmin();
     const activeDeviceId = await getActiveDeviceId();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -395,19 +426,23 @@ export async function handleModeToggleAction(isManual: boolean) {
     const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
     return { success: true, actuatorState };
   } catch (err: any) {
-    console.error('Unexpected error in server action:', err);
-    return { success: false, error: err?.message || 'Failed to toggle control mode.' };
+    console.error(
+      'Unexpected error in server action:',
+      err?.code || err?.message || 'Unknown error'
+    );
+    return { success: false, error: 'Failed to toggle control mode.' };
   }
 }
 
-export async function logCareActivityAction(description: string) {
+export async function logCareActivityAction(command: ManualCareCommand) {
   try {
-    const accID = await getLoggedInAccID();
-    if (!accID) return { success: false, error: 'Not authenticated' };
+    const auth = await requireAuthenticatedUser();
+    if (!auth.authorized) return { success: false, error: 'Not authenticated' };
 
-    const cleanDesc = typeof description === 'string' ? description.trim() : '';
-    if (!cleanDesc || cleanDesc.length > MAX_ACTIVITY_DESC_LENGTH) {
-      return { success: false, error: 'Invalid activity description.' };
+    const accID = auth.user.AccID;
+    const cleanDesc = formatCareCommandDescription(command);
+    if (!cleanDesc) {
+      return { success: false, error: 'Invalid activity command.' };
     }
 
     const activeDeviceId = await getActiveDeviceId();
@@ -415,7 +450,7 @@ export async function logCareActivityAction(description: string) {
       return { success: false, error: 'No connected device found for care activity.' };
     }
 
-    const supabase = getSupabase();
+    const supabase = getSupabaseAdmin();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -451,7 +486,7 @@ export async function logCareActivityAction(description: string) {
 
         await supabase.from('CareAct').insert([
           {
-            desc: 'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)',
+            desc: `System automatically reverted to Automatic control due to ${MANUAL_LOCK_TIMEOUT_SECONDS}s timeout (Equipment reset to OFF)`,
             AccID: accID,
             device_id: activeDeviceId,
             created_at: nowIso,
@@ -501,7 +536,10 @@ export async function logCareActivityAction(description: string) {
     const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
     return { success: true, actuatorState };
   } catch (err: any) {
-    console.error('Unexpected error in server action:', err);
-    return { success: false, error: err?.message || 'Failed to log care activity.' };
+    console.error(
+      'Unexpected error in server action:',
+      err?.code || err?.message || 'Unknown error'
+    );
+    return { success: false, error: 'Failed to log care activity.' };
   }
 }

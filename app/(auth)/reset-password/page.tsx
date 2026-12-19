@@ -58,6 +58,7 @@ function ResetPasswordForm() {
             name="password"
             required
             minLength={8}
+            maxLength={64}
             placeholder="Enter new password"
             className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 transition-all text-sm"
           />
@@ -70,6 +71,7 @@ function ResetPasswordForm() {
             name="confirmPassword"
             required
             minLength={8}
+            maxLength={64}
             placeholder="Confirm new password"
             className="w-full px-4 py-2 border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 transition-all text-sm"
           />

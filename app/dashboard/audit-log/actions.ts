@@ -2,6 +2,9 @@
 'use server';
 
 import { getSupabaseAdmin, requireAdmin } from '../rbac';
+import { sanitizeImageUrl } from '../session';
+
+const MAX_AUDIT_ROWS = 200;
 
 const roleColors: Record<string, string> = {
   admin: 'bg-purple-100 text-purple-700',
@@ -15,11 +18,37 @@ const normalizeRoleKey = (role: string) => {
   return lower === 'administrator' ? 'admin' : lower;
 };
 
-export async function fetchAuditLogsAction() {
+interface AuditLogPayloadItem {
+  id: number;
+  dateTime: string;
+  role: string;
+  notification: string;
+  category: string;
+  user: string;
+  email: string;
+  profileKey: string | null;
+  initials: string;
+  avatarBg: string;
+  rawDate: string;
+}
+
+interface FetchAuditLogsResult {
+  success: boolean;
+  logs: AuditLogPayloadItem[];
+  profiles: Record<string, string>;
+  error: string | null;
+}
+
+export async function fetchAuditLogsAction(): Promise<FetchAuditLogsResult> {
   try {
     const auth = await requireAdmin();
     if (!auth.authorized) {
-      return { success: false, logs: [], error: auth.error };
+      return {
+        success: false,
+        logs: [],
+        profiles: {},
+        error: auth.error || 'Unauthorized.',
+      };
     }
 
     const supabase = getSupabaseAdmin();
@@ -38,12 +67,23 @@ export async function fetchAuditLogsAction() {
           profile
         )
       `)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(MAX_AUDIT_ROWS);
 
     if (auditError || !auditData) {
-      console.error('Error fetching Audit table:', auditError);
-      return { success: false, logs: [] };
+      console.error(
+        'Error fetching Audit table:',
+        auditError?.code || auditError?.message || 'No data returned'
+      );
+      return {
+        success: false,
+        logs: [],
+        profiles: {},
+        error: 'Unable to load audit logs.',
+      };
     }
+
+    const profiles: Record<string, string> = {};
 
     const formattedLogs = auditData.map((log: any) => {
       const dateObj = new Date(log.created_at);
@@ -60,7 +100,18 @@ export async function fetchAuditLogsAction() {
       const username = log.UserAcc?.username || `User ID: ${log.AccID ?? 'Unknown'}`;
       const email = log.UserAcc?.email || 'N/A';
       const role = log.UserAcc?.role || 'User';
-      const profile = log.UserAcc?.profile || null;
+      const safeProfile = sanitizeImageUrl(log.UserAcc?.profile);
+
+      let profileKey: string | null = null;
+      if (safeProfile) {
+        profileKey =
+          log.AccID !== null && log.AccID !== undefined
+            ? `acc_${String(log.AccID)}`
+            : `row_${String(log.AudID)}`;
+        if (!Object.prototype.hasOwnProperty.call(profiles, profileKey)) {
+          profiles[profileKey] = safeProfile;
+        }
+      }
 
       const initials =
         String(username)
@@ -72,7 +123,9 @@ export async function fetchAuditLogsAction() {
           .toUpperCase() || 'US';
 
       const roleKey = normalizeRoleKey(String(role));
-      const avatarBg = roleColors[roleKey] || roleColors['default'];
+      const avatarBg = Object.prototype.hasOwnProperty.call(roleColors, roleKey)
+        ? roleColors[roleKey]
+        : roleColors['default'];
 
       let category = 'System Event';
       if (log.desc) {
@@ -100,16 +153,29 @@ export async function fetchAuditLogsAction() {
         category,
         user: String(username),
         email: String(email),
-        profile,
+        profileKey,
         initials,
         avatarBg,
         rawDate: log.created_at,
       };
     });
 
-    return { success: true, logs: formattedLogs };
+    return { success: true, logs: formattedLogs, profiles, error: null };
   } catch (err) {
-    console.error('Unexpected error fetching audit logs:', err);
-    return { success: false, logs: [] };
+    const reason =
+      err && typeof err === 'object'
+        ? String(
+            (err as { code?: unknown; message?: unknown }).code ||
+              (err as { message?: unknown }).message ||
+              'Unknown error'
+          )
+        : 'Unknown error';
+    console.error('Unexpected error fetching audit logs:', reason);
+    return {
+      success: false,
+      logs: [],
+      profiles: {},
+      error: 'Unable to load audit logs.',
+    };
   }
 }

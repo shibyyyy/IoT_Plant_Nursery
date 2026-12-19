@@ -1,15 +1,16 @@
 // app/dashboard/rbac.ts
 import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
-
-const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+import { SESSION_COOKIE_NAME, verifySessionToken } from './session';
 
 export interface AuthenticatedUser {
   AccID: number;
+  SettingID: number | null;
   username: string;
   email: string | null;
   role: string;
   status: string;
+  profile: string | null;
 }
 
 export type AuthCheckResult =
@@ -37,23 +38,17 @@ export const isDeactivatedStatus = (status?: string | null) => {
 
 export async function requireAuthenticatedUser(): Promise<AuthCheckResult> {
   const cookieStore = await cookies();
-  const username = cookieStore.get('sproutly_session')?.value?.trim();
-  const lastActiveRaw = cookieStore.get('sproutly_last_active')?.value;
+  const session = verifySessionToken(cookieStore.get(SESSION_COOKIE_NAME)?.value);
 
-  if (!username) {
-    return { authorized: false, error: 'Unauthorized: Please log in.' };
-  }
-
-  const lastActiveMs = Number(lastActiveRaw);
-  if (!Number.isFinite(lastActiveMs) || Date.now() - lastActiveMs > SESSION_IDLE_TIMEOUT_MS) {
-    return { authorized: false, error: 'Session expired: Please log in again.' };
+  if (!session) {
+    return { authorized: false, error: 'Unauthorized or session expired: Please log in again.' };
   }
 
   const supabase = getSupabaseAdmin();
   const { data: user, error } = await supabase
     .from('UserAcc')
-    .select('AccID, username, email, role, status')
-    .ilike('username', username)
+    .select('AccID, SettingID, username, email, role, status, profile')
+    .eq('AccID', session.accId)
     .maybeSingle();
 
   if (error || !user) {
@@ -68,10 +63,12 @@ export async function requireAuthenticatedUser(): Promise<AuthCheckResult> {
     authorized: true,
     user: {
       AccID: user.AccID,
+      SettingID: user.SettingID ?? null,
       username: user.username,
       email: user.email ?? null,
       role: user.role || 'Staff',
       status: user.status || 'Active',
+      profile: user.profile ?? null,
     },
   };
 }
