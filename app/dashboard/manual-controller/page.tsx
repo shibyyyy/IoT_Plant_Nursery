@@ -20,16 +20,26 @@ import {
   getGlobalManualStateAction,
   getManualControllerDeviceAction,
   LiveSensorReading,
+  ActuatorState,
 } from './actions';
 
 type ParameterKey = 'Temperature' | 'Soil Moisture' | 'Sunlight' | 'Water Reservoir';
 type StatusLevel = 'Safe' | 'Warning' | 'Danger';
 
+type LiveActuatorUpdate = {
+  pumpState?: boolean;
+  shadeState?: boolean;
+  pumpTimer?: number;
+};
+
 const DEFAULT_PARAMETER: ParameterKey = 'Temperature';
+const DEFAULT_PUMP_TIMER = 30;
 const MAX_LIVE_BUFFER_POINTS = 240;
 const BUFFER_RETENTION_MS = 24 * 60 * 60 * 1000;
 const REALTIME_DISCOVERY_CHANNEL = 'esp32-discovery';
 const MANUAL_PUMP_WATER_MIN_PCT = 40;
+const COMMAND_ACK_WINDOW_MS = 4000;
+const ACTUATOR_SYNC_INTERVAL_MS = 4000;
 
 const PARAMETER_OPTIONS: { key: ParameterKey; label: string }[] = [
   { key: 'Temperature', label: 'Temperature' },
@@ -108,10 +118,7 @@ const STATUS_COLORS: Record<StatusLevel, string> = {
   Danger: '#ef4444',
 };
 
-function parseWebSocketSensorPayload(
-  raw: any,
-  expectedDeviceId?: string | null
-): LiveSensorReading | null {
+function extractBroadcastPayload(raw: any, expectedDeviceId?: string | null): any | null {
   if (!raw || typeof raw !== 'object') return null;
 
   const payload =
@@ -129,6 +136,89 @@ function parseWebSocketSensorPayload(
   ) {
     return null;
   }
+
+  return payload;
+}
+
+function parseBooleanState(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value > 0;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (['on', 'true', '1', 'running', 'open', 'opened', 'active'].includes(normalized)) {
+      return true;
+    }
+    if (['off', 'false', '0', 'closed', 'close', 'stopped', 'idle', 'inactive'].includes(normalized)) {
+      return false;
+    }
+  }
+  return undefined;
+}
+
+function parseWebSocketActuatorPayload(
+  raw: any,
+  expectedDeviceId?: string | null
+): LiveActuatorUpdate | null {
+  const payload = extractBroadcastPayload(raw, expectedDeviceId);
+  if (!payload) return null;
+
+  const rawPump =
+    payload.pumpState ??
+    payload.pump_state ??
+    payload.pumpOn ??
+    payload.pump_on ??
+    payload.isPumpOn ??
+    payload.is_pump_on ??
+    payload.isManualPumpOn ??
+    payload.pump_running ??
+    payload.pumpStatus ??
+    payload.pump_status ??
+    payload.pump;
+
+  const rawShade =
+    payload.shadeState ??
+    payload.shade_state ??
+    payload.shadeOn ??
+    payload.shade_on ??
+    payload.isShadeOpen ??
+    payload.is_shade_open ??
+    payload.isShadeRunning ??
+    payload.sunShadeState ??
+    payload.sun_shade_state ??
+    payload.sunshadeState ??
+    payload.sunshade_state ??
+    payload.shadeStatus ??
+    payload.shade_status ??
+    payload.sunshade ??
+    payload.shade;
+
+  const rawTimer =
+    payload.pumpTimer ?? payload.pump_timer ?? payload.pumpDuration ?? payload.pump_duration;
+
+  const pumpState = rawPump !== undefined ? parseBooleanState(rawPump) : undefined;
+  const shadeState = rawShade !== undefined ? parseBooleanState(rawShade) : undefined;
+
+  let pumpTimer: number | undefined;
+  if (rawTimer !== undefined) {
+    const parsedTimer = Number(rawTimer);
+    if (Number.isFinite(parsedTimer) && parsedTimer >= 0 && parsedTimer <= 60) {
+      pumpTimer = Math.round(parsedTimer);
+    }
+  }
+
+  if (pumpState === undefined && shadeState === undefined && pumpTimer === undefined) {
+    return null;
+  }
+
+  return { pumpState, shadeState, pumpTimer };
+}
+
+function parseWebSocketSensorPayload(
+  raw: any,
+  expectedDeviceId?: string | null
+): LiveSensorReading | null {
+  const payload = extractBroadcastPayload(raw, expectedDeviceId);
+  if (!payload) return null;
 
   const rawTemp = payload.temperature ?? payload.temp ?? payload.t;
   const rawSoil =
@@ -188,8 +278,13 @@ export default function ManualControllerPage() {
   const [isTogglingMode, setIsTogglingMode] = useState(false);
 
   const [pumpState, setPumpState] = useState(false);
-  const [pumpTimer, setPumpTimer] = useState(30);
+  const [pumpTimer, setPumpTimer] = useState(DEFAULT_PUMP_TIMER);
   const [shadeState, setShadeState] = useState(false);
+  const [isUpdatingPump, setIsUpdatingPump] = useState(false);
+  const [isUpdatingShade, setIsUpdatingShade] = useState(false);
+  const [actuatorSyncSource, setActuatorSyncSource] = useState<'esp32' | 'careact' | 'default'>(
+    'default'
+  );
   const [latestWaterLevel, setLatestWaterLevel] = useState<number | null>(null);
 
   const [selectedParameter, setSelectedParameter] = useState<ParameterKey>(DEFAULT_PARAMETER);
@@ -209,23 +304,172 @@ export default function ManualControllerPage() {
     activeDeviceIdRef.current = activeDeviceId;
   }, [activeDeviceId]);
 
+  const isTogglingModeRef = useRef(isTogglingMode);
+  useEffect(() => {
+    isTogglingModeRef.current = isTogglingMode;
+  }, [isTogglingMode]);
+
   const pumpStateRef = useRef(pumpState);
   useEffect(() => {
     pumpStateRef.current = pumpState;
   }, [pumpState]);
+
+  const shadeStateRef = useRef(shadeState);
+  useEffect(() => {
+    shadeStateRef.current = shadeState;
+  }, [shadeState]);
+
+  const pumpTimerRef = useRef(pumpTimer);
+  useEffect(() => {
+    pumpTimerRef.current = pumpTimer;
+  }, [pumpTimer]);
 
   const latestWaterLevelRef = useRef<number | null>(latestWaterLevel);
   useEffect(() => {
     latestWaterLevelRef.current = latestWaterLevel;
   }, [latestWaterLevel]);
 
+  // Track whether ESP32 sends live actuator state over WebSocket (takes priority over CareAct)
+  const hasLiveActuatorPumpRef = useRef(false);
+  const hasLiveActuatorShadeRef = useRef(false);
+  const hasLiveActuatorTimerRef = useRef(false);
+
+  // Brief optimistic-update guards so stale in-flight frames never snap a toggle back
+  const pendingPumpRef = useRef<{ target: boolean; expiresAt: number } | null>(null);
+  const pendingShadeRef = useRef<{ target: boolean; expiresAt: number } | null>(null);
+  const pendingTimerRef = useRef<{ target: number; expiresAt: number } | null>(null);
+
+  // Sequence guard so older async sync responses cannot overwrite newer user actions
+  const commandSeqRef = useRef(0);
+
   const isDisconnected = !isCheckingDevice && !hasConnectedDevice;
   const isFiltered = selectedParameter !== DEFAULT_PARAMETER;
 
   const resetEquipmentUi = useCallback(() => {
+    hasLiveActuatorPumpRef.current = false;
+    hasLiveActuatorShadeRef.current = false;
+    hasLiveActuatorTimerRef.current = false;
+    pendingPumpRef.current = null;
+    pendingShadeRef.current = null;
+    pendingTimerRef.current = null;
     pumpStateRef.current = false;
+    shadeStateRef.current = false;
+    pumpTimerRef.current = DEFAULT_PUMP_TIMER;
     setPumpState(false);
     setShadeState(false);
+    setPumpTimer(DEFAULT_PUMP_TIMER);
+    setActuatorSyncSource('default');
+  }, []);
+
+  const applyLiveActuatorPayload = useCallback((update: LiveActuatorUpdate) => {
+    const now = Date.now();
+
+    if (update.pumpState !== undefined) {
+      hasLiveActuatorPumpRef.current = true;
+      setActuatorSyncSource('esp32');
+      const pending = pendingPumpRef.current;
+
+      if (pending && now < pending.expiresAt) {
+        if (update.pumpState === pending.target) {
+          pendingPumpRef.current = null;
+          if (pumpStateRef.current !== update.pumpState) {
+            pumpStateRef.current = update.pumpState;
+            setPumpState(update.pumpState);
+          }
+        }
+      } else {
+        pendingPumpRef.current = null;
+        if (pumpStateRef.current !== update.pumpState) {
+          pumpStateRef.current = update.pumpState;
+          setPumpState(update.pumpState);
+        }
+      }
+    }
+
+    if (update.shadeState !== undefined) {
+      hasLiveActuatorShadeRef.current = true;
+      setActuatorSyncSource('esp32');
+      const pending = pendingShadeRef.current;
+
+      if (pending && now < pending.expiresAt) {
+        if (update.shadeState === pending.target) {
+          pendingShadeRef.current = null;
+          if (shadeStateRef.current !== update.shadeState) {
+            shadeStateRef.current = update.shadeState;
+            setShadeState(update.shadeState);
+          }
+        }
+      } else {
+        pendingShadeRef.current = null;
+        if (shadeStateRef.current !== update.shadeState) {
+          shadeStateRef.current = update.shadeState;
+          setShadeState(update.shadeState);
+        }
+      }
+    }
+
+    if (update.pumpTimer !== undefined) {
+      hasLiveActuatorTimerRef.current = true;
+      const pending = pendingTimerRef.current;
+
+      if (pending && now < pending.expiresAt) {
+        if (update.pumpTimer === pending.target) {
+          pendingTimerRef.current = null;
+          if (pumpTimerRef.current !== update.pumpTimer) {
+            pumpTimerRef.current = update.pumpTimer;
+            setPumpTimer(update.pumpTimer);
+          }
+        }
+      } else {
+        pendingTimerRef.current = null;
+        if (pumpTimerRef.current !== update.pumpTimer) {
+          pumpTimerRef.current = update.pumpTimer;
+          setPumpTimer(update.pumpTimer);
+        }
+      }
+    }
+  }, []);
+
+  const applyServerActuatorState = useCallback((state?: ActuatorState | null) => {
+    if (!state) return;
+    const now = Date.now();
+
+    if (!hasLiveActuatorPumpRef.current) {
+      const pending = pendingPumpRef.current;
+      if (!pending || now >= pending.expiresAt) {
+        pendingPumpRef.current = null;
+        if (pumpStateRef.current !== state.pumpState) {
+          pumpStateRef.current = state.pumpState;
+          setPumpState(state.pumpState);
+        }
+      }
+    }
+
+    if (!hasLiveActuatorShadeRef.current) {
+      const pending = pendingShadeRef.current;
+      if (!pending || now >= pending.expiresAt) {
+        pendingShadeRef.current = null;
+        if (shadeStateRef.current !== state.shadeState) {
+          shadeStateRef.current = state.shadeState;
+          setShadeState(state.shadeState);
+        }
+      }
+    }
+
+    if (!hasLiveActuatorTimerRef.current) {
+      const pending = pendingTimerRef.current;
+      if (!pending || now >= pending.expiresAt) {
+        pendingTimerRef.current = null;
+        if (pumpTimerRef.current !== state.pumpTimer) {
+          pumpTimerRef.current = state.pumpTimer;
+          setPumpTimer(state.pumpTimer);
+        }
+      }
+    }
+
+    if (!hasLiveActuatorPumpRef.current && !hasLiveActuatorShadeRef.current) {
+      setActuatorSyncSource(state.source === 'careact' ? 'careact' : 'default');
+    }
   }, []);
 
   const appendWebSocketReading = useCallback(
@@ -260,10 +504,17 @@ export default function ManualControllerPage() {
     []
   );
 
-  // Restore current tab's WebSocket session buffer when navigating back to this view
+  // Restore current tab's WebSocket session buffer and reset per-device live actuator flags
   useEffect(() => {
     latestWaterLevelRef.current = null;
     setLatestWaterLevel(null);
+    hasLiveActuatorPumpRef.current = false;
+    hasLiveActuatorShadeRef.current = false;
+    hasLiveActuatorTimerRef.current = false;
+    pendingPumpRef.current = null;
+    pendingShadeRef.current = null;
+    pendingTimerRef.current = null;
+
     if (!activeDeviceId || typeof window === 'undefined') {
       setLiveBuffer([]);
       return;
@@ -308,30 +559,33 @@ export default function ManualControllerPage() {
   }, [resetEquipmentUi]);
 
   const syncGlobalManualState = useCallback(async () => {
+    const syncSeq = commandSeqRef.current;
     const res = await getGlobalManualStateAction();
-    if (res.success) {
-      if (res.isManualActive) {
-        if (res.holderAccID && res.currentAccID && res.holderAccID === res.currentAccID) {
-          setIsManualControl(true);
-          setIsLockedByOther(false);
-          setLockHolderName(null);
-          setModeNotice(null);
-        } else {
-          setIsManualControl(false);
-          setIsLockedByOther(true);
-          setLockHolderName(res.holderUsername || 'Another user');
-          resetEquipmentUi();
-        }
-      } else {
-        setIsManualControl((prev) => {
-          if (prev) resetEquipmentUi();
-          return false;
-        });
+
+    if (!res.success || syncSeq !== commandSeqRef.current) {
+      return;
+    }
+
+    if (res.isManualActive) {
+      if (res.holderAccID && res.currentAccID && res.holderAccID === res.currentAccID) {
+        setIsManualControl(true);
         setIsLockedByOther(false);
         setLockHolderName(null);
+      } else {
+        setIsManualControl(false);
+        setIsLockedByOther(true);
+        setLockHolderName(res.holderUsername || 'Another user');
       }
+    } else {
+      setIsManualControl(false);
+      setIsLockedByOther(false);
+      setLockHolderName(null);
     }
-  }, [resetEquipmentUi]);
+
+    if (activeDeviceIdRef.current) {
+      applyServerActuatorState(res.actuatorState);
+    }
+  }, [applyServerActuatorState]);
 
   useEffect(() => {
     setIsMounted(true);
@@ -339,7 +593,7 @@ export default function ManualControllerPage() {
     syncGlobalManualState();
 
     const handleDeviceSync = () => {
-      syncConnectedDevice();
+      syncConnectedDevice().then(() => syncGlobalManualState());
     };
 
     window.addEventListener('sproutly:device-changed', handleDeviceSync);
@@ -348,6 +602,27 @@ export default function ManualControllerPage() {
       window.removeEventListener('sproutly:device-changed', handleDeviceSync);
     };
   }, [syncConnectedDevice, syncGlobalManualState]);
+
+  // Periodically sync manual lock ownership and fallback CareAct actuator state when visible
+  useEffect(() => {
+    if (!hasConnectedDevice || !activeDeviceId) return;
+
+    const runSyncIfIdle = () => {
+      if (document.visibilityState === 'visible' && !isTogglingModeRef.current) {
+        syncGlobalManualState();
+      }
+    };
+
+    const interval = setInterval(runSyncIfIdle, ACTUATOR_SYNC_INTERVAL_MS);
+    window.addEventListener('focus', runSyncIfIdle);
+    document.addEventListener('visibilitychange', runSyncIfIdle);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', runSyncIfIdle);
+      document.removeEventListener('visibilitychange', runSyncIfIdle);
+    };
+  }, [hasConnectedDevice, activeDeviceId, syncGlobalManualState]);
 
   // Subscribe directly to Supabase Realtime WebSocket (`esp32-discovery` -> `sensor-live`)
   useEffect(() => {
@@ -376,6 +651,12 @@ export default function ManualControllerPage() {
         },
       })
       .on('broadcast', { event: 'sensor-live' }, (msg) => {
+        // Apply actuator state BEFORE water level so an ESP32 auto-shutoff does not double-log OFF
+        const actuatorUpdate = parseWebSocketActuatorPayload(msg, activeDeviceIdRef.current);
+        if (actuatorUpdate) {
+          applyLiveActuatorPayload(actuatorUpdate);
+        }
+
         const parsed = parseWebSocketSensorPayload(msg, activeDeviceIdRef.current);
         if (parsed) {
           latestWaterLevelRef.current = parsed.water_lvl;
@@ -394,7 +675,7 @@ export default function ManualControllerPage() {
     return () => {
       realtimeClient.removeChannel(channel);
     };
-  }, [hasConnectedDevice, activeDeviceId, appendWebSocketReading]);
+  }, [hasConnectedDevice, activeDeviceId, appendWebSocketReading, applyLiveActuatorPayload]);
 
   const isWaitingForWaterLevel = hasConnectedDevice && latestWaterLevel === null;
   const isWaterLevelLow =
@@ -404,7 +685,10 @@ export default function ManualControllerPage() {
     !isManualControl ||
     isLockedByOther ||
     isDisconnected ||
+    isUpdatingPump ||
     (!pumpState && isPumpBlockedByWater);
+  const isShadeToggleDisabled =
+    !isManualControl || isLockedByOther || isDisconnected || isUpdatingShade;
 
   const formatWaterPct = (val: number) => val.toFixed(1).replace(/\.0$/, '');
 
@@ -416,6 +700,7 @@ export default function ManualControllerPage() {
       isLockedByOther ||
       !pumpState ||
       !pumpStateRef.current ||
+      pendingPumpRef.current?.target === false ||
       latestWaterLevel === null ||
       latestWaterLevel >= MANUAL_PUMP_WATER_MIN_PCT
     ) {
@@ -423,6 +708,8 @@ export default function ManualControllerPage() {
     }
 
     // Flip synchronously so back-to-back 1s broadcasts cannot double-log CareAct
+    commandSeqRef.current += 1;
+    pendingPumpRef.current = { target: false, expiresAt: Date.now() + COMMAND_ACK_WINDOW_MS };
     pumpStateRef.current = false;
     setPumpState(false);
     setModeNotice(
@@ -433,12 +720,20 @@ export default function ManualControllerPage() {
 
     logCareActivityAction('Water pump turned OFF').then((res) => {
       if (!res.success) {
-        if (res.error === 'Not authenticated') {
+        pendingPumpRef.current = null;
+        if (res.error === 'Not authenticated' || res.lockExpired || res.lockedByOther) {
           setIsManualControl(false);
-          resetEquipmentUi();
-        } else if (res.error) {
+          if (res.actuatorState) {
+            applyServerActuatorState(res.actuatorState);
+          }
+          syncGlobalManualState();
+        }
+        if (res.error) {
           setModeNotice(res.error);
         }
+      } else if (!hasLiveActuatorPumpRef.current) {
+        pendingPumpRef.current = null;
+        applyServerActuatorState(res.actuatorState);
       }
     });
   }, [
@@ -447,12 +742,14 @@ export default function ManualControllerPage() {
     isLockedByOther,
     pumpState,
     latestWaterLevel,
-    resetEquipmentUi,
+    applyServerActuatorState,
+    syncGlobalManualState,
   ]);
 
   const handleTogglePump = async () => {
-    if (!isManualControl || isLockedByOther || !hasConnectedDevice) return;
-    const newState = !pumpState;
+    if (!isManualControl || isLockedByOther || !hasConnectedDevice || isUpdatingPump) return;
+    const prevState = pumpStateRef.current;
+    const newState = !prevState;
 
     if (newState && isPumpBlockedByWater) {
       setModeNotice(
@@ -466,53 +763,112 @@ export default function ManualControllerPage() {
     }
 
     setModeNotice(null);
+    commandSeqRef.current += 1;
+    pendingPumpRef.current = { target: newState, expiresAt: Date.now() + COMMAND_ACK_WINDOW_MS };
     pumpStateRef.current = newState;
     setPumpState(newState);
+    setIsUpdatingPump(true);
+
     const res = await logCareActivityAction(`Water pump turned ${newState ? 'ON' : 'OFF'}`);
+    setIsUpdatingPump(false);
+
     if (!res.success) {
-      if (res.error === 'Not authenticated') {
+      pendingPumpRef.current = null;
+      if (!hasLiveActuatorPumpRef.current && res.actuatorState) {
+        applyServerActuatorState(res.actuatorState);
+      } else {
+        pumpStateRef.current = prevState;
+        setPumpState(prevState);
+      }
+
+      if (res.error === 'Not authenticated' || res.lockExpired || res.lockedByOther) {
         setIsManualControl(false);
-        resetEquipmentUi();
-      } else if (res.error) {
+        syncGlobalManualState();
+      }
+      if (res.error) {
         setModeNotice(res.error);
       }
+    } else if (!hasLiveActuatorPumpRef.current) {
+      pendingPumpRef.current = null;
+      applyServerActuatorState(res.actuatorState);
     }
   };
 
   const handleAdjustTimer = async (amount: number) => {
     if (!isManualControl || isLockedByOther || !hasConnectedDevice) return;
-    const nextTimer = pumpTimer + amount;
-    if (nextTimer < 0 || nextTimer > 60 || nextTimer === pumpTimer) return;
+    const prevTimer = pumpTimerRef.current;
+    const nextTimer = prevTimer + amount;
+    if (nextTimer < 0 || nextTimer > 60 || nextTimer === prevTimer) return;
+
+    commandSeqRef.current += 1;
+    pendingTimerRef.current = { target: nextTimer, expiresAt: Date.now() + COMMAND_ACK_WINDOW_MS };
+    pumpTimerRef.current = nextTimer;
     setPumpTimer(nextTimer);
+
     const res = await logCareActivityAction(`Water pump timer adjusted to ${nextTimer} seconds`);
     if (!res.success) {
-      if (res.error === 'Not authenticated') {
+      pendingTimerRef.current = null;
+      if (!hasLiveActuatorTimerRef.current && res.actuatorState) {
+        applyServerActuatorState(res.actuatorState);
+      } else {
+        pumpTimerRef.current = prevTimer;
+        setPumpTimer(prevTimer);
+      }
+
+      if (res.error === 'Not authenticated' || res.lockExpired || res.lockedByOther) {
         setIsManualControl(false);
-        resetEquipmentUi();
-      } else if (res.error) {
+        syncGlobalManualState();
+      }
+      if (res.error) {
         setModeNotice(res.error);
       }
+    } else if (!hasLiveActuatorTimerRef.current) {
+      pendingTimerRef.current = null;
+      applyServerActuatorState(res.actuatorState);
     }
   };
 
   const handleToggleShade = async () => {
-    if (!isManualControl || isLockedByOther || !hasConnectedDevice) return;
-    const newState = !shadeState;
+    if (!isManualControl || isLockedByOther || !hasConnectedDevice || isUpdatingShade) return;
+    const prevState = shadeStateRef.current;
+    const newState = !prevState;
+
+    setModeNotice(null);
+    commandSeqRef.current += 1;
+    pendingShadeRef.current = { target: newState, expiresAt: Date.now() + COMMAND_ACK_WINDOW_MS };
+    shadeStateRef.current = newState;
     setShadeState(newState);
+    setIsUpdatingShade(true);
+
     const res = await logCareActivityAction(`Sun shade set to ${newState ? 'RUNNING' : 'CLOSED'}`);
+    setIsUpdatingShade(false);
+
     if (!res.success) {
-      if (res.error === 'Not authenticated') {
+      pendingShadeRef.current = null;
+      if (!hasLiveActuatorShadeRef.current && res.actuatorState) {
+        applyServerActuatorState(res.actuatorState);
+      } else {
+        shadeStateRef.current = prevState;
+        setShadeState(prevState);
+      }
+
+      if (res.error === 'Not authenticated' || res.lockExpired || res.lockedByOther) {
         setIsManualControl(false);
-        resetEquipmentUi();
-      } else if (res.error) {
+        syncGlobalManualState();
+      }
+      if (res.error) {
         setModeNotice(res.error);
       }
+    } else if (!hasLiveActuatorShadeRef.current) {
+      pendingShadeRef.current = null;
+      applyServerActuatorState(res.actuatorState);
     }
   };
 
   const handleToggleMode = async () => {
     if (isLockedByOther || isTogglingMode || !hasConnectedDevice) return;
 
+    commandSeqRef.current += 1;
     setIsTogglingMode(true);
     setModeNotice(null);
 
@@ -522,13 +878,16 @@ export default function ManualControllerPage() {
 
     if (!res.success) {
       setModeNotice(res.error || 'Unable to switch control mode.');
+      if (res.actuatorState) {
+        applyServerActuatorState(res.actuatorState);
+      }
       await syncGlobalManualState();
       return;
     }
 
     setIsManualControl(newState);
-    if (!newState) {
-      resetEquipmentUi();
+    if (res.actuatorState) {
+      applyServerActuatorState(res.actuatorState);
     }
     await syncGlobalManualState();
   };
@@ -785,13 +1144,36 @@ export default function ManualControllerPage() {
           isDisconnected
             ? 'grayscale opacity-65 pointer-events-none select-none'
             : !isManualControl || isLockedByOther
-            ? 'opacity-50 pointer-events-none select-none'
+            ? 'opacity-65 pointer-events-none select-none'
             : ''
         }`}
       >
-        <h2 className="text-base sm:text-lg font-extrabold text-gray-900 mb-4">
-          Equipment controls
-        </h2>
+        <div className="flex flex-wrap items-center gap-2.5 mb-4">
+          <h2 className="text-base sm:text-lg font-extrabold text-gray-900">
+            Equipment controls
+          </h2>
+          {!isDisconnected && actuatorSyncSource !== 'default' && (
+            <span
+              className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                actuatorSyncSource === 'esp32'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-gray-100 border-gray-200 text-gray-600'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  actuatorSyncSource === 'esp32' ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400'
+                }`}
+              />
+              <span>
+                {actuatorSyncSource === 'esp32'
+                  ? 'Synced with ESP32'
+                  : 'Synced from Care Activity'}
+              </span>
+            </span>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
           {/* Water Pump Card */}
           <div className="bg-white border border-gray-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between min-h-40 sm:min-h-44 gap-3 transition-shadow hover:shadow-md">
@@ -824,18 +1206,18 @@ export default function ManualControllerPage() {
                   onClick={handleTogglePump}
                   disabled={isPumpToggleDisabled}
                   title={
-                    isWaterLevelLow
+                    !pumpState && isWaterLevelLow
                       ? `Disabled: water level is below ${MANUAL_PUMP_WATER_MIN_PCT}%`
-                      : isWaitingForWaterLevel
+                      : !pumpState && isWaitingForWaterLevel
                       ? 'Waiting for live water tank reading'
                       : undefined
                   }
                   className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none ${
+                    pumpState && !isDisconnected ? 'bg-green-500' : 'bg-gray-200'
+                  } ${
                     isPumpToggleDisabled
-                      ? 'opacity-50 cursor-not-allowed bg-gray-300'
-                      : pumpState && !isDisconnected
-                      ? 'bg-green-500 cursor-pointer'
-                      : 'bg-gray-200 cursor-pointer'
+                      ? 'opacity-60 cursor-not-allowed'
+                      : 'cursor-pointer'
                   }`}
                 >
                   <div
@@ -890,9 +1272,13 @@ export default function ManualControllerPage() {
                 <button
                   type="button"
                   onClick={handleToggleShade}
-                  disabled={!isManualControl || isLockedByOther || isDisconnected}
-                  className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none cursor-pointer ${
+                  disabled={isShadeToggleDisabled}
+                  className={`w-11 h-6 rounded-full transition-colors flex items-center px-1 focus:outline-none ${
                     shadeState && !isDisconnected ? 'bg-green-500' : 'bg-gray-200'
+                  } ${
+                    isShadeToggleDisabled
+                      ? 'opacity-60 cursor-not-allowed'
+                      : 'cursor-pointer'
                   }`}
                 >
                   <div

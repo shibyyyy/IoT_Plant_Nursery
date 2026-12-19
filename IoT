@@ -1,0 +1,1220 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebSocketsClient.h>
+#include <Wire.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_TSL2561_U.h>
+#include <ESP32Servo.h>
+#include "esp_system.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+
+// ===================== WI-FI & SUPABASE CONFIG =====================
+const char* WIFI_SSID     = "";
+const char* WIFI_PASSWORD = "";
+const char* SUPABASE_URL  = "";
+const char* SUPABASE_HOST = ""; // Bare domain for SSL WebSocket
+const char* SUPABASE_KEY  = "";
+const char* DEVICE_ID     = "";
+const char* DEVICE_NAME   = "";
+
+// ===================== POWER & TROUBLESHOOTING SWITCHES =====================
+const bool          DISABLE_BROWNOUT_DETECTOR = false;
+const uint32_t      CPU_MHZ                   = 240; // Full speed for fast HTTPS TLS handshakes
+const unsigned long SERVO_STARTUP_DELAY_MS    = 1500UL;
+
+// ===================== PIN DEFINITIONS =====================
+const int PIN_VOLTAGE         = 34; // Battery pack voltage divider sensor (ADC1_CH6, input-only)
+const int PIN_CHARGER_VOLTAGE = 23; // Charger/solar voltage divider sensor (Digital HIGH >= ~2.0V = charging)
+const int PIN_RAIN            = 35;
+const int PIN_SOIL            = 32;
+const int PIN_WATER_LVL       = 33;
+const int PIN_SERVO           = 18;
+const int PIN_I2C_SDA         = 21;
+const int PIN_I2C_SCL         = 22;
+const int PIN_DS18B20         = 4;
+const int PIN_STATUS_LED      = 19; // Green LED: solid ON when charging, 1s heartbeat blink otherwise
+const int PIN_ALERT_LED       = 27;
+const int PIN_PUMP_RELAY      = 26;
+
+// Active-LOW relay module: LOW = ON, HIGH = OFF (prevents pump running at boot)
+const bool PUMP_RELAY_ACTIVE_HIGH = false;
+
+// ===================== AUTOMATION THRESHOLDS =====================
+const int ALERT_WATER_MIN_PCT   = 30;
+const int ALERT_BATTERY_MIN_PCT = 20;
+
+const int           AUTO_PUMP_MOISTURE_MAX_PCT = 30;      // Turn ON when soil moisture <= 30%
+const int           AUTO_PUMP_WATER_MIN_PCT    = 40;      // Block/stop auto pump when water level < 40%
+const int           MANUAL_PUMP_WATER_MIN_PCT  = 40;      // Block/stop manual pump when water level < 40%
+const unsigned long AUTO_PUMP_MAX_RUN_MS       = 30000UL; // Max continuous auto run per cycle (safety)
+const unsigned long AUTO_PUMP_COOLDOWN_MS      = 10000UL; // Cooldown before re-triggering if still <= 30%
+
+const float SERVO_TEMP_TRIGGER_C   = 28.1;
+const float SUNLIGHT_LUX_THRESHOLD = 100.0;
+const int   SERVO_RAIN_TRIGGER_ADC = 2500;
+
+const int           SERVO_RETRACTED_ANGLE    = 0;
+const int           SERVO_DEPLOYED_ANGLE     = 90;
+const int           SERVO_MIN_US             = 500;     // Pulse width at 0 deg
+const int           SERVO_MAX_US             = 2500;    // Pulse width at 180 deg (90 deg = 1500 us)
+const unsigned long SERVO_SWEEP_DURATION_MS  = 5000UL;  // 5 seconds for full 0->90 deploy & 90->0 retract
+const unsigned long SERVO_STEP_INTERVAL_MS   = 20UL;    // 50 Hz smooth micro-step update
+const unsigned long SERVO_HOLD_MS            = 5000UL;
+
+const unsigned long SAMPLE_INTERVAL_MS    = 1000UL;   // 1s sensor sampling for live dashboard cards
+const unsigned long TEMP_CONV_MS          = 750UL;
+const unsigned long REALTIME_BCAST_MS     = 1000UL;   // 1s WebSocket broadcast (cards only, not saved in DB)
+const unsigned long WS_HEARTBEAT_MS       = 25000UL;  // Keeps Supabase WebSocket open
+const unsigned long REMOTE_POLL_MS        = 3000UL;   // Poll remote control every 3s
+const unsigned long TELEMETRY_UPLOAD_MS   = 300000UL; // 5 mins (300,000 ms) save to EnvParam for graph
+const unsigned long MANUAL_FAILSAFE_MS    = 15000UL;
+
+// ===================== SELF-RECOVERY SETTINGS =====================
+const unsigned long NET_CHECK_MS           = 5000UL;
+const unsigned long WIFI_RETRY_MS          = 20000UL;
+const unsigned long WIFI_DOWN_RESTART_MS   = 60000UL;
+const unsigned long WS_DOWN_RESTART_MS     = 90000UL;
+const uint32_t      MIN_MAX_ALLOC_HEAP     = 30000;
+const int           LOW_HEAP_STRIKES_MAX   = 3;
+const unsigned long HEAP_LOG_MS            = 10000UL;
+
+// ===================== SENSOR CALIBRATION =====================
+const float VOLTAGE_DIVIDER_RATIO   = 5.0;
+const float VOLTAGE_CALIBRATION     = 1.72;
+const float BATTERY_MIN_V           = 6.00;
+const float BATTERY_MAX_V           = 8.40;
+
+const int SOIL_DRY_ADC = 3200;
+const int SOIL_WET_ADC = 1400;
+
+const int WATER_EMPTY_ADC = 500;
+const int WATER_FULL_ADC  = 2600;
+
+// Separate state structs for battery display (GPIO 34) and charging indicator (GPIO 23)
+struct BatteryStatus {
+  float voltage;
+  float pinMillivolts;
+  int rawAdc;
+  int percent;
+};
+
+struct ChargingStatus {
+  bool isCharging;
+  bool rawPinHigh;
+};
+
+struct EnvReadings {
+  float temperature;
+  int soilRaw;
+  int soilPercent;
+  float lux;
+  int sunlightState;
+  int waterRaw;
+  int waterPercent;
+  int rainRaw;
+};
+
+struct CareActItem {
+  String id;
+  String desc;
+  String createdAt;
+};
+
+BatteryStatus  latestBat = { 0.0, 0.0, 0, 0 };
+ChargingStatus latestChg = { false, false };
+EnvReadings    latestEnv = { 0.0, 0, 0, 0.0, 0, 0, 0, 4095 };
+
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature tempSensor(&oneWire);
+Adafruit_TSL2561_Unified tsl = Adafruit_TSL2561_Unified(TSL2561_ADDR_FLOAT, 12345);
+Servo sunshadeServo;
+WebSocketsClient webSocket;
+
+bool tslReady               = false;
+bool tempSensorReady        = false;
+bool servoReady             = false;
+bool tempConversionPending  = false;
+bool isSunshadeDeployed     = false;
+
+int currentServoAngle = SERVO_RETRACTED_ANGLE;
+int targetServoAngle  = SERVO_RETRACTED_ANGLE;
+int currentServoUs    = SERVO_MIN_US;
+int startServoUs      = SERVO_MIN_US;
+int targetServoUs     = SERVO_MIN_US;
+
+bool          wsConnected     = false;
+bool          wsChannelJoined = false;
+uint32_t      wsMsgRef        = 1;
+String        wsJoinRef       = "";
+unsigned long wsJoinSentMs    = 0;
+bool          wsStarted       = false;
+
+// Remote manual control & automatic pump state
+bool          isManualMode           = false;
+bool          isManualPumpOn         = false;
+bool          isAutoPumpOn           = false;
+int           manualPumpDurationSec  = 30;
+unsigned long manualPumpStartMs      = 0;
+unsigned long autoPumpStartMs        = 0;
+unsigned long autoPumpLastStopMs     = 0;
+unsigned long lastManualActivityMs   = 0;
+String        lastProcessedCreatedAt = "";
+String        lastProcessedId        = "";
+bool          actuatorStateDirty     = false;
+
+unsigned long lastSampleMs          = 0;
+unsigned long lastTempRequestMs     = 0;
+unsigned long servoMoveStartMs      = 0;
+unsigned long lastServoStepMs       = 0;
+unsigned long lastServoChangeMs     = 0;
+unsigned long lastHeartbeatMs       = 0;
+unsigned long lastRemotePollMs      = 0;
+unsigned long lastTelemetryUploadMs = 0;
+unsigned long lastRealtimeBcastMs   = 0;
+unsigned long lastWsHeartbeatMs     = 0;
+
+// Accumulated sunlight exposure within the current 5-minute EnvParam window
+unsigned long sunExposureAccumMs    = 0;
+unsigned long lastSunTrackMs        = 0;
+
+float minBatteryVoltage = 99.0;
+
+unsigned long getAccumulatedSunSeconds() {
+  return sunExposureAccumMs / 1000UL;
+}
+
+int angleToMicroseconds(int angle) {
+  int clamped = constrain(angle, 0, 180);
+  return SERVO_MIN_US + ((clamped * (SERVO_MAX_US - SERVO_MIN_US)) / 180);
+}
+
+int microsecondsToAngle(int us) {
+  int clamped = constrain(us, SERVO_MIN_US, SERVO_MAX_US);
+  return ((clamped - SERVO_MIN_US) * 180) / (SERVO_MAX_US - SERVO_MIN_US);
+}
+
+String supabaseBaseUrl() {
+  return String(SUPABASE_URL);
+}
+
+const char* resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "Power-on";
+    case ESP_RST_SW:        return "Software reset";
+    case ESP_RST_PANIC:     return "Crash/panic";
+    case ESP_RST_INT_WDT:   return "Interrupt watchdog";
+    case ESP_RST_TASK_WDT:  return "Task watchdog";
+    case ESP_RST_WDT:       return "Other watchdog";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT (supply dipped below ~2.43V)";
+    case ESP_RST_DEEPSLEEP: return "Deep sleep wake";
+    default:                return "Other/unknown";
+  }
+}
+
+void writePumpRelay(bool turnOn) {
+  bool wasActive = isManualPumpOn || isAutoPumpOn;
+  isManualPumpOn = turnOn;
+  if (!turnOn) {
+    isAutoPumpOn = false;
+  }
+  bool nowActive = isManualPumpOn || isAutoPumpOn;
+  if (wasActive != nowActive) {
+    actuatorStateDirty = true;
+  }
+  int level = (turnOn == PUMP_RELAY_ACTIVE_HIGH) ? HIGH : LOW;
+  digitalWrite(PIN_PUMP_RELAY, level);
+  if (turnOn) {
+    manualPumpStartMs = millis();
+  }
+  Serial.printf("[Pump Relay] %s (GPIO %d -> %s, Timer: %ds)\n",
+                turnOn ? "ON" : "OFF",
+                PIN_PUMP_RELAY,
+                level == HIGH ? "HIGH" : "LOW",
+                manualPumpDurationSec);
+}
+
+void setAutoPumpState(bool turnOn, unsigned long now, const char* reason) {
+  if (turnOn == isAutoPumpOn) return;
+
+  isAutoPumpOn = turnOn;
+  isManualPumpOn = false;
+  int level = (turnOn == PUMP_RELAY_ACTIVE_HIGH) ? HIGH : LOW;
+  digitalWrite(PIN_PUMP_RELAY, level);
+
+  if (turnOn) {
+    autoPumpStartMs = now;
+  } else {
+    autoPumpLastStopMs = now;
+  }
+  actuatorStateDirty = true;
+
+  Serial.printf("[Auto Pump] %s (%s)\n", turnOn ? "ON" : "OFF", reason);
+}
+
+void initServo() {
+  ESP32PWM::allocateTimer(1);
+  sunshadeServo.setPeriodHertz(50);
+  sunshadeServo.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
+
+  currentServoAngle = SERVO_RETRACTED_ANGLE;
+  targetServoAngle  = SERVO_RETRACTED_ANGLE;
+  currentServoUs    = angleToMicroseconds(currentServoAngle);
+  startServoUs      = currentServoUs;
+  targetServoUs     = currentServoUs;
+
+  sunshadeServo.writeMicroseconds(currentServoUs);
+  servoMoveStartMs  = millis();
+  lastServoStepMs   = millis();
+  lastServoChangeMs = millis();
+  servoReady = true;
+  Serial.println("[Servo] Attached.");
+}
+
+void startServoSweep(int nextTargetAngle, unsigned long now) {
+  if (targetServoAngle == nextTargetAngle) return;
+
+  startServoUs      = currentServoUs;
+  targetServoAngle  = nextTargetAngle;
+  targetServoUs     = angleToMicroseconds(nextTargetAngle);
+  servoMoveStartMs  = now;
+  lastServoStepMs   = now;
+  lastServoChangeMs = now;
+}
+
+void setSunshadePosition(bool deploy, unsigned long now, bool highTemp, bool highLight, bool rainActive) {
+  if (!servoReady) return;
+  if (currentServoUs != targetServoUs) return;
+  if (now - lastServoChangeMs < SERVO_HOLD_MS) return;
+
+  int nextTarget = deploy ? SERVO_DEPLOYED_ANGLE : SERVO_RETRACTED_ANGLE;
+  if (isSunshadeDeployed != deploy || targetServoAngle != nextTarget) {
+    isSunshadeDeployed = deploy;
+    actuatorStateDirty = true;
+    startServoSweep(nextTarget, now);
+    Serial.printf("[Auto Sunshade] %s -> %d deg in 5s (Temp:%d Light:%d Rain:%d)\n",
+                  deploy ? "DEPLOYING" : "RETRACTING",
+                  targetServoAngle,
+                  highTemp ? 1 : 0,
+                  highLight ? 1 : 0,
+                  rainActive ? 1 : 0);
+  }
+}
+
+void setManualSunshadePosition(bool deploy, unsigned long now) {
+  if (!servoReady) return;
+  isSunshadeDeployed = deploy;
+  actuatorStateDirty = true;
+  int nextTarget = deploy ? SERVO_DEPLOYED_ANGLE : SERVO_RETRACTED_ANGLE;
+  startServoSweep(nextTarget, now);
+  Serial.printf("[Manual Sunshade] %s -> %d deg in 5s\n",
+                deploy ? "RUNNING (DEPLOY)" : "CLOSED (RETRACT)",
+                targetServoAngle);
+}
+
+void updateServoSmooth(unsigned long now) {
+  if (!servoReady) return;
+  if (currentServoUs == targetServoUs) return;
+  if (now - lastServoStepMs < SERVO_STEP_INTERVAL_MS) return;
+  lastServoStepMs = now;
+
+  int fullUsRange = abs(angleToMicroseconds(SERVO_DEPLOYED_ANGLE) - angleToMicroseconds(SERVO_RETRACTED_ANGLE));
+  int moveUsRange = abs(targetServoUs - startServoUs);
+  unsigned long sweepDuration = (fullUsRange > 0)
+      ? (SERVO_SWEEP_DURATION_MS * (unsigned long)moveUsRange) / (unsigned long)fullUsRange
+      : SERVO_SWEEP_DURATION_MS;
+
+  unsigned long elapsed = now - servoMoveStartMs;
+  int nextUs = currentServoUs;
+
+  if (sweepDuration == 0 || elapsed >= sweepDuration) {
+    nextUs = targetServoUs;
+  } else {
+    long deltaUs = (long)(targetServoUs - startServoUs);
+    nextUs = startServoUs + (int)((deltaUs * (long)elapsed) / (long)sweepDuration);
+  }
+
+  if (nextUs != currentServoUs) {
+    currentServoUs = nextUs;
+    currentServoAngle = (currentServoUs == targetServoUs)
+        ? targetServoAngle
+        : microsecondsToAngle(currentServoUs);
+    sunshadeServo.writeMicroseconds(currentServoUs);
+  }
+}
+
+void updateAutomatedActuators(const EnvReadings& env, unsigned long now) {
+  // 1. Automatic water pump: block/stop if water level < 40%; otherwise ON when soil <= 30%, OFF when > 30%
+  bool waterSufficient = (env.waterPercent >= AUTO_PUMP_WATER_MIN_PCT);
+  if (!waterSufficient) {
+    if (isAutoPumpOn) {
+      setAutoPumpState(false, now, "Water level < 40%");
+    }
+  } else if (env.soilPercent <= AUTO_PUMP_MOISTURE_MAX_PCT) {
+    if (!isAutoPumpOn) {
+      bool cooldownElapsed =
+          (autoPumpLastStopMs == 0) || (now - autoPumpLastStopMs >= AUTO_PUMP_COOLDOWN_MS);
+      if (cooldownElapsed) {
+        setAutoPumpState(true, now, "Soil moisture <= 30% & water >= 40%");
+      }
+    } else if (now - autoPumpStartMs >= AUTO_PUMP_MAX_RUN_MS) {
+      setAutoPumpState(false, now, "Max auto run time reached");
+    }
+  } else if (isAutoPumpOn) {
+    setAutoPumpState(false, now, "Soil moisture > 30%");
+  }
+
+  // 2. Automatic sunshade: 0 -> 90 deg in 5s when triggered, 90 -> 0 deg in 5s when normal
+  bool highTemp   = (env.temperature >= SERVO_TEMP_TRIGGER_C);
+  bool highLight  = (env.sunlightState == 1);
+  bool rainActive = (env.rainRaw <= SERVO_RAIN_TRIGGER_ADC);
+  setSunshadePosition(highTemp || highLight || rainActive, now, highTemp, highLight, rainActive);
+}
+
+void exitManualModeToAuto(const char* reason) {
+  if (isManualMode || isManualPumpOn) {
+    Serial.printf("[Mode] Reverting to AUTOMATIC (%s)\n", reason);
+    actuatorStateDirty = true;
+  }
+  isManualMode = false;
+  if (isManualPumpOn) {
+    writePumpRelay(false);
+  }
+}
+
+// ===================== SUPABASE REALTIME DISCOVERY =====================
+void sendChannelJoin() {
+  wsChannelJoined = false;
+  wsJoinRef = String(wsMsgRef++);
+  String m = "{\"topic\":\"realtime:esp32-discovery\",\"event\":\"phx_join\",\"payload\":{"
+             "\"config\":{\"broadcast\":{\"ack\":false,\"self\":false},"
+             "\"presence\":{\"key\":\"" + String(DEVICE_ID) + "\"}},"
+             "\"access_token\":\"" + String(SUPABASE_KEY) + "\"},"
+             "\"ref\":\"" + wsJoinRef + "\"}";
+  webSocket.sendTXT(m);
+  wsJoinSentMs = millis();
+}
+
+void sendPresenceTrack() {
+  if (!wsConnected || !wsChannelJoined) return;
+  String ssidStr = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
+  String m = "{\"topic\":\"realtime:esp32-discovery\",\"event\":\"presence\",\"payload\":{"
+             "\"type\":\"presence\",\"event\":\"track\",\"payload\":{"
+             "\"deviceId\":\"" + String(DEVICE_ID) + "\",\"name\":\"" + String(DEVICE_NAME) + "\","
+             "\"apSsid\":\"Sproutly-Setup\",\"portalIp\":\"192.168.4.1\",\"wifiSsid\":\"" + ssidStr + "\"}},"
+             "\"ref\":\"" + String(wsMsgRef++) + "\"}";
+  webSocket.sendTXT(m);
+}
+
+void sendRealtimeBroadcasts() {
+  if (!wsConnected || !wsChannelJoined) return;
+
+  String ssidStr = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
+
+  // 1. Battery display broadcast (sourced strictly from GPIO 34)
+  String batMsg = "{";
+  batMsg += "\"topic\":\"realtime:esp32-discovery\",";
+  batMsg += "\"event\":\"broadcast\",";
+  batMsg += "\"payload\":{";
+  batMsg += "\"type\":\"broadcast\",";
+  batMsg += "\"event\":\"battery-live\",";
+  batMsg += "\"payload\":{";
+  batMsg += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
+  batMsg += "\"name\":\"" + String(DEVICE_NAME) + "\",";
+  batMsg += "\"apSsid\":\"Sproutly-Setup\",";
+  batMsg += "\"portalIp\":\"192.168.4.1\",";
+  batMsg += "\"wifiSsid\":\"" + ssidStr + "\",";
+  batMsg += "\"battery\":" + String(latestBat.percent) + ",";
+  batMsg += "\"voltage\":" + String(latestBat.voltage, 2) + ",";
+  batMsg += "\"isCharging\":" + String(latestChg.isCharging ? "true" : "false");
+  batMsg += "}},";
+  batMsg += "\"ref\":\"" + String(wsMsgRef++) + "\"";
+  batMsg += "}";
+  webSocket.sendTXT(batMsg);
+
+  // 2. Independent charging indicator broadcast (sourced strictly from GPIO 23)
+  String chgMsg = "{";
+  chgMsg += "\"topic\":\"realtime:esp32-discovery\",";
+  chgMsg += "\"event\":\"broadcast\",";
+  chgMsg += "\"payload\":{";
+  chgMsg += "\"type\":\"broadcast\",";
+  chgMsg += "\"event\":\"charging-live\",";
+  chgMsg += "\"payload\":{";
+  chgMsg += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
+  chgMsg += "\"name\":\"" + String(DEVICE_NAME) + "\",";
+  chgMsg += "\"isCharging\":" + String(latestChg.isCharging ? "true" : "false");
+  chgMsg += "}},";
+  chgMsg += "\"ref\":\"" + String(wsMsgRef++) + "\"";
+  chgMsg += "}";
+  webSocket.sendTXT(chgMsg);
+
+  // 3. Environmental sensor cards + live actuator state broadcast
+  bool pumpActive = isManualPumpOn || isAutoPumpOn;
+  String sensorMsg = "{";
+  sensorMsg += "\"topic\":\"realtime:esp32-discovery\",";
+  sensorMsg += "\"event\":\"broadcast\",";
+  sensorMsg += "\"payload\":{";
+  sensorMsg += "\"type\":\"broadcast\",";
+  sensorMsg += "\"event\":\"sensor-live\",";
+  sensorMsg += "\"payload\":{";
+  sensorMsg += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
+  sensorMsg += "\"name\":\"" + String(DEVICE_NAME) + "\",";
+  sensorMsg += "\"apSsid\":\"Sproutly-Setup\",";
+  sensorMsg += "\"portalIp\":\"192.168.4.1\",";
+  sensorMsg += "\"wifiSsid\":\"" + ssidStr + "\",";
+  sensorMsg += "\"temperature\":" + String(latestEnv.temperature, 1) + ",";
+  sensorMsg += "\"soil\":" + String(latestEnv.soilPercent) + ",";
+  sensorMsg += "\"sunlight\":" + String(latestEnv.sunlightState) + ",";
+  sensorMsg += "\"sunlight_duration\":" + String(getAccumulatedSunSeconds()) + ",";
+  sensorMsg += "\"water_lvl\":" + String(latestEnv.waterPercent) + ",";
+  sensorMsg += "\"pump_on\":" + String(pumpActive ? "true" : "false") + ",";
+  sensorMsg += "\"shade_on\":" + String(isSunshadeDeployed ? "true" : "false") + ",";
+  sensorMsg += "\"pump_timer\":" + String(manualPumpDurationSec) + ",";
+  sensorMsg += "\"manual_mode\":" + String(isManualMode ? "true" : "false");
+  sensorMsg += "}},";
+  sensorMsg += "\"ref\":\"" + String(wsMsgRef++) + "\"";
+  sensorMsg += "}";
+  webSocket.sendTXT(sensorMsg);
+}
+
+void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_DISCONNECTED:
+      wsConnected     = false;
+      wsChannelJoined = false;
+      Serial.println("[Realtime] Disconnected.");
+      break;
+
+    case WStype_CONNECTED:
+      wsConnected = true;
+      Serial.println("[Realtime] Connected -> joining...");
+      sendChannelJoin();
+      lastWsHeartbeatMs = millis();
+      break;
+
+    case WStype_TEXT: {
+      const char* msg = (const char*)payload;
+      bool ours = strstr(msg, "realtime:esp32-discovery") != nullptr;
+
+      if (ours && strstr(msg, "\"phx_reply\"") && wsJoinRef.length() &&
+          strstr(msg, ("\"ref\":\"" + wsJoinRef + "\"").c_str())) {
+        if (strstr(msg, "\"status\":\"ok\"")) {
+          wsChannelJoined = true;
+          Serial.println("[Realtime] Joined esp32-discovery.");
+          sendPresenceTrack();
+          sendRealtimeBroadcasts();
+          lastRealtimeBcastMs = millis();
+        } else {
+          Serial.printf("[Realtime] Join rejected: %s\n", msg);
+        }
+      } else if (ours && (strstr(msg, "\"phx_close\"") || strstr(msg, "\"phx_error\""))) {
+        wsChannelJoined = false;
+        wsJoinSentMs = millis();
+        Serial.println("[Realtime] Channel closed by server.");
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+void initRealtimeDiscovery() {
+  String wsPath = "/realtime/v1/websocket?apikey=" + String(SUPABASE_KEY) + "&vsn=1.0.0";
+  webSocket.beginSSL(SUPABASE_HOST, 443, wsPath.c_str());
+  webSocket.onEvent(onWebSocketEvent);
+  webSocket.setReconnectInterval(5000);
+  webSocket.enableHeartbeat(15000, 10000, 3);
+  wsStarted = true;
+}
+
+// ===================== SUPABASE REST HELPERS =====================
+String extractJsonField(const String& obj, const String& key) {
+  String pattern = "\"" + key + "\":";
+  int idx = obj.indexOf(pattern);
+  if (idx < 0) return "";
+  idx += pattern.length();
+  while (idx < (int)obj.length() && obj[idx] == ' ') idx++;
+  if (idx >= (int)obj.length()) return "";
+
+  if (obj[idx] == '"') {
+    int start = idx + 1;
+    int end = start;
+    while (end < (int)obj.length()) {
+      if (obj[end] == '"' && obj[end - 1] != '\\') break;
+      end++;
+    }
+    return obj.substring(start, end);
+  } else {
+    int end = idx;
+    while (end < (int)obj.length() && obj[end] != ',' && obj[end] != '}') {
+      end++;
+    }
+    String val = obj.substring(idx, end);
+    val.trim();
+    return val;
+  }
+}
+
+bool supabaseGet(const String& endpoint, String& outPayload) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setHandshakeTimeout(5);
+
+  HTTPClient http;
+  http.setReuse(false);
+  http.setConnectTimeout(3000);
+  http.setTimeout(4000);
+
+  String url = supabaseBaseUrl() + endpoint;
+  if (!http.begin(client, url)) {
+    Serial.println("[Supabase GET Error] http.begin failed");
+    return false;
+  }
+  http.addHeader("apikey", SUPABASE_KEY);
+
+  int code = http.GET();
+  if (code == 200) {
+    outPayload = http.getString();
+    http.end();
+    client.stop();
+    return true;
+  }
+
+  Serial.printf("[Supabase GET Error] HTTP %d on %s\n", code, endpoint.c_str());
+  http.end();
+  client.stop();
+  return false;
+}
+
+bool supabasePost(const String& endpoint, const String& jsonBody) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setHandshakeTimeout(5);
+
+  HTTPClient http;
+  http.setReuse(false);
+  http.setConnectTimeout(3000);
+  http.setTimeout(4000);
+
+  String url = supabaseBaseUrl() + endpoint;
+  if (!http.begin(client, url)) {
+    return false;
+  }
+  http.addHeader("apikey", SUPABASE_KEY);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Prefer", "return=minimal");
+
+  int code = http.POST(jsonBody);
+  bool ok = (code >= 200 && code < 300);
+  if (!ok) {
+    Serial.printf("[Supabase POST Error] HTTP %d on %s\n", code, endpoint.c_str());
+  }
+  http.end();
+  client.stop();
+  return ok;
+}
+
+void applyCareActCommand(const String& desc, unsigned long now) {
+  Serial.printf("[Remote Command] %s\n", desc.c_str());
+
+  if (desc == "System switched to Manual control") {
+    isManualMode = true;
+    lastManualActivityMs = now;
+    if (isAutoPumpOn) {
+      setAutoPumpState(false, now, "Switched to Manual mode");
+    }
+    writePumpRelay(false);
+    actuatorStateDirty = true;
+    return;
+  }
+
+  if (desc.startsWith("System switched to Automatic control") ||
+      desc.startsWith("System automatically reverted to Automatic control")) {
+    exitManualModeToAuto(desc.c_str());
+    return;
+  }
+
+  if (!isManualMode) {
+    Serial.println("[Remote Command] Ignored because isManualMode == false");
+    return;
+  }
+
+  lastManualActivityMs = now;
+
+  if (desc == "Water pump turned ON") {
+    if (latestEnv.waterPercent < MANUAL_PUMP_WATER_MIN_PCT) {
+      writePumpRelay(false);
+      Serial.printf("[Manual Pump] Blocked ON (water level %d%% < %d%%)\n",
+                    latestEnv.waterPercent,
+                    MANUAL_PUMP_WATER_MIN_PCT);
+    } else {
+      writePumpRelay(true);
+    }
+  } else if (desc == "Water pump turned OFF") {
+    writePumpRelay(false);
+  } else if (desc.startsWith("Water pump timer adjusted to ")) {
+    int sec = desc.substring(29).toInt();
+    manualPumpDurationSec = constrain(sec, 0, 60);
+    Serial.printf("[Pump Timer] Set to %d seconds\n", manualPumpDurationSec);
+    if (isManualPumpOn) {
+      if (manualPumpDurationSec == 0) {
+        writePumpRelay(false);
+      } else {
+        manualPumpStartMs = now;
+      }
+    }
+  } else if (desc == "Sun shade set to RUNNING") {
+    setManualSunshadePosition(true, now);
+  } else if (desc == "Sun shade set to CLOSED") {
+    setManualSunshadePosition(false, now);
+  }
+  actuatorStateDirty = true;
+}
+
+void seedLatestCareActBaseline() {
+  String payload;
+  String ep = "/rest/v1/CareAct?device_id=eq." + String(DEVICE_ID) +
+              "&select=id,desc,created_at&order=created_at.desc&limit=1";
+  if (supabaseGet(ep, payload)) {
+    int objStart = payload.indexOf('{');
+    int objEnd   = payload.indexOf('}', objStart);
+    if (objStart >= 0 && objEnd > objStart) {
+      String obj = payload.substring(objStart, objEnd + 1);
+      lastProcessedId        = extractJsonField(obj, "id");
+      lastProcessedCreatedAt = extractJsonField(obj, "created_at");
+      Serial.printf("[Baseline] Seeded CareAct id=%s at %s\n",
+                    lastProcessedId.c_str(),
+                    lastProcessedCreatedAt.c_str());
+    } else {
+      Serial.println("[Baseline] No prior CareAct rows found for this device_id.");
+    }
+  }
+}
+
+void syncRemoteController(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  String userPayload;
+  if (supabaseGet("/rest/v1/UserAcc?is_global_manual=eq.true&select=AccID,is_global_manual&limit=1", userPayload)) {
+    bool serverManualActive = (userPayload.indexOf("\"is_global_manual\":true") >= 0);
+    if (serverManualActive) {
+      lastManualActivityMs = now;
+      if (!isManualMode) {
+        isManualMode = true;
+        if (isAutoPumpOn) {
+          setAutoPumpState(false, now, "Entered Manual mode via UserAcc lock");
+        }
+        actuatorStateDirty = true;
+        Serial.println("[Mode] Entered MANUAL control via UserAcc lock.");
+      }
+    } else if (!serverManualActive && isManualMode) {
+      exitManualModeToAuto("UserAcc lock released");
+    }
+  }
+
+  webSocket.loop();
+
+  String carePayload;
+  String ep = "/rest/v1/CareAct?device_id=eq." + String(DEVICE_ID) +
+              "&select=id,desc,created_at&order=created_at.desc&limit=5";
+  if (!supabaseGet(ep, carePayload)) return;
+
+  CareActItem items[5];
+  int count = 0;
+  int searchPos = 0;
+
+  while (count < 5) {
+    int start = carePayload.indexOf('{', searchPos);
+    if (start < 0) break;
+    int end = carePayload.indexOf('}', start);
+    if (end < 0) break;
+
+    String obj = carePayload.substring(start, end + 1);
+    items[count].id        = extractJsonField(obj, "id");
+    items[count].desc      = extractJsonField(obj, "desc");
+    items[count].createdAt = extractJsonField(obj, "created_at");
+    count++;
+    searchPos = end + 1;
+  }
+
+  for (int i = count - 1; i >= 0; i--) {
+    if (items[i].createdAt.length() == 0) continue;
+
+    bool isNewer = false;
+    if (lastProcessedCreatedAt.length() == 0) {
+      isNewer = true;
+    } else if (items[i].createdAt > lastProcessedCreatedAt) {
+      isNewer = true;
+    } else if (items[i].createdAt == lastProcessedCreatedAt && items[i].id != lastProcessedId) {
+      isNewer = true;
+    }
+
+    if (isNewer) {
+      lastProcessedCreatedAt = items[i].createdAt;
+      lastProcessedId        = items[i].id;
+      applyCareActCommand(items[i].desc, now);
+    }
+  }
+}
+
+bool uploadTelemetry(const EnvReadings& env) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  unsigned long accumulatedSunSec = getAccumulatedSunSeconds();
+
+  String json = "{";
+  json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  json += "\"temperature\":" + String(env.temperature, 1) + ",";
+  json += "\"soil\":" + String(env.soilPercent) + ",";
+  json += "\"sunlight\":" + String(accumulatedSunSec) + ",";
+  json += "\"water_lvl\":" + String(env.waterPercent);
+  json += "}";
+
+  if (supabasePost("/rest/v1/EnvParam", json)) {
+    sunExposureAccumMs = 0;
+    Serial.printf("[Telemetry] 5-min EnvParam snapshot uploaded (sunlight=%lus).\n", accumulatedSunSec);
+    return true;
+  }
+  return false;
+}
+
+// ===================== SENSOR READINGS (NON-BLOCKING) =====================
+float readPinMillivolts(int pin, int samples = 16) {
+  uint32_t sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += analogReadMilliVolts(pin);
+    delayMicroseconds(150);
+  }
+  return (float)sum / samples;
+}
+
+int readAveragedAdc(int pin, int samples = 12) {
+  uint32_t sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(150);
+  }
+  return sum / samples;
+}
+
+// 1. Battery pack voltage & percentage (GPIO 34 only)
+BatteryStatus readBatteryStatus() {
+  BatteryStatus b;
+
+  b.rawAdc = readAveragedAdc(PIN_VOLTAGE);
+  b.pinMillivolts = readPinMillivolts(PIN_VOLTAGE);
+
+  float batPinVolts = b.pinMillivolts / 1000.0;
+  float rawBatVoltage = batPinVolts * VOLTAGE_DIVIDER_RATIO * VOLTAGE_CALIBRATION;
+  b.voltage = round(rawBatVoltage * 100.0) / 100.0;
+
+  float pct = ((b.voltage - BATTERY_MIN_V) / (BATTERY_MAX_V - BATTERY_MIN_V)) * 100.0;
+  b.percent = constrain((int)round(pct), 0, 100);
+
+  if (b.voltage > 0.5 && b.voltage < minBatteryVoltage) {
+    minBatteryVoltage = b.voltage;
+  }
+  return b;
+}
+
+// 2. Charging indicator status (GPIO 23 only, independent of GPIO 34)
+ChargingStatus readChargingStatus() {
+  static bool debouncedCharging = false;
+  static bool lastRawHigh       = false;
+
+  ChargingStatus c;
+  c.rawPinHigh = (digitalRead(PIN_CHARGER_VOLTAGE) == HIGH);
+
+  if (c.rawPinHigh == lastRawHigh) {
+    debouncedCharging = c.rawPinHigh;
+  }
+  lastRawHigh = c.rawPinHigh;
+  c.isCharging = debouncedCharging;
+
+  return c;
+}
+
+EnvReadings readEnvSensors() {
+  EnvReadings env;
+  unsigned long now = millis();
+
+  env.temperature = latestEnv.temperature;
+  if (tempSensorReady && tempConversionPending && (now - lastTempRequestMs >= TEMP_CONV_MS)) {
+    float t = tempSensor.getTempCByIndex(0);
+    if (t != DEVICE_DISCONNECTED_C && t >= -40.0 && t <= 85.0) {
+      env.temperature = round(t * 10.0) / 10.0;
+    } else {
+      env.temperature = 0.0;
+    }
+    tempSensor.requestTemperatures();
+    lastTempRequestMs = now;
+  }
+
+  env.soilRaw = readAveragedAdc(PIN_SOIL);
+  env.soilPercent = constrain(map(env.soilRaw, SOIL_DRY_ADC, SOIL_WET_ADC, 0, 100), 0, 100);
+
+  env.lux = 0.0;
+  if (tslReady) {
+    sensors_event_t event;
+    tsl.getEvent(&event);
+    if (event.light > 0) env.lux = event.light;
+  }
+  env.sunlightState = (env.lux >= SUNLIGHT_LUX_THRESHOLD) ? 1 : 0;
+
+  env.waterRaw = readAveragedAdc(PIN_WATER_LVL);
+  env.waterPercent = constrain(map(env.waterRaw, WATER_EMPTY_ADC, WATER_FULL_ADC, 0, 100), 0, 100);
+
+  env.rainRaw = readAveragedAdc(PIN_RAIN);
+
+  return env;
+}
+
+void printSensorReadings(const EnvReadings& env, const BatteryStatus& bat, const ChargingStatus& chg) {
+  bool pumpActive = isManualPumpOn || isAutoPumpOn;
+  const char* pumpStateLabel = isAutoPumpOn
+      ? "AUTO <=30%"
+      : (isManualPumpOn
+          ? "MANUAL"
+          : ((!isManualMode && env.waterPercent < AUTO_PUMP_WATER_MIN_PCT && env.soilPercent <= AUTO_PUMP_MOISTURE_MAX_PCT)
+              ? "BLOCKED (Water <40%)"
+              : "IDLE"));
+
+  Serial.println("================ SENSOR READINGS ================");
+  Serial.printf("Control Mode  : %s | Realtime: %s\n",
+                isManualMode ? "MANUAL (Remote)" : "AUTOMATIC",
+                (wsConnected && wsChannelJoined) ? "ONLINE" : "CONNECTING");
+  Serial.printf("Temperature   : %.1f C\n", env.temperature);
+  Serial.printf("Soil Moisture : %d%% (ADC: %d)\n", env.soilPercent, env.soilRaw);
+  Serial.printf("Sunlight      : %s (%.1f lux | Window accum: %lus)\n",
+                env.sunlightState == 1 ? "Exposed (1)" : "Shaded (0)",
+                env.lux,
+                getAccumulatedSunSeconds());
+  Serial.printf("Water Tank    : %d%% (ADC: %d)\n", env.waterPercent, env.waterRaw);
+  Serial.printf("Rain Sensor   : %s (ADC: %d)\n", env.rainRaw <= SERVO_RAIN_TRIGGER_ADC ? "RAIN DETECTED" : "Dry", env.rainRaw);
+  Serial.printf("Battery       : %d%% (%.2f V | GPIO34: %.0f mV, ADC: %d | lowest seen %.2f V)\n",
+                bat.percent,
+                bat.voltage,
+                bat.pinMillivolts,
+                bat.rawAdc,
+                minBatteryVoltage);
+  Serial.printf("Charging      : %s (GPIO23: %s)\n",
+                chg.isCharging ? "CHARGING" : "DISCHARGING",
+                chg.rawPinHigh ? "HIGH" : "LOW");
+  Serial.printf("Sunshade      : %s (%d/%d deg | %d us)\n",
+                isSunshadeDeployed ? "DEPLOYED" : "RETRACTED",
+                currentServoAngle,
+                targetServoAngle,
+                currentServoUs);
+  Serial.printf("Water Pump    : %s (%s, Timer: %ds)\n",
+                pumpActive ? "ON" : "OFF",
+                pumpStateLabel,
+                manualPumpDurationSec);
+  Serial.println("=================================================");
+}
+
+void updateStatusLed(unsigned long now) {
+  if (latestChg.isCharging) {
+    digitalWrite(PIN_STATUS_LED, HIGH);
+  } else if (now - lastHeartbeatMs >= 1000UL) {
+    lastHeartbeatMs = now;
+    digitalWrite(PIN_STATUS_LED, !digitalRead(PIN_STATUS_LED));
+  }
+}
+
+void updateAlertLed(const EnvReadings& env, const BatteryStatus& bat) {
+  bool isLowWater   = (env.waterPercent < ALERT_WATER_MIN_PCT);
+  bool isLowBattery = (bat.percent <= ALERT_BATTERY_MIN_PCT);
+
+  digitalWrite(PIN_ALERT_LED, (isLowWater || isLowBattery) ? HIGH : LOW);
+}
+
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setTxPower(WIFI_POWER_17dBm);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 12000UL) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("[WiFi] Failed to connect — check SSID/password or 2.4 GHz band.");
+  }
+}
+
+// ===================== SELF-RECOVERY =====================
+void safeRestart(const char* reason) {
+  Serial.printf("[Recovery] Restarting: %s\n", reason);
+  writePumpRelay(false);
+  digitalWrite(PIN_PUMP_RELAY, PUMP_RELAY_ACTIVE_HIGH ? LOW : HIGH);
+  Serial.flush();
+  delay(200);
+  ESP.restart();
+}
+
+void maintainConnectivity(unsigned long now) {
+  static unsigned long lastNetCheckMs  = 0;
+  static unsigned long wifiDownSinceMs = 0;
+  static unsigned long lastWifiRetryMs = 0;
+  static unsigned long wsDownSinceMs   = 0;
+  static int           lowHeapStrikes  = 0;
+
+  if (now - lastNetCheckMs < NET_CHECK_MS) return;
+  lastNetCheckMs = now;
+
+  // --- Wi-Fi supervision ---
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiDownSinceMs == 0) {
+      wifiDownSinceMs = now;
+      lastWifiRetryMs = now;
+      Serial.println("[Recovery] Wi-Fi lost, waiting for auto-reconnect...");
+    }
+    unsigned long downFor = now - wifiDownSinceMs;
+    if (downFor >= WIFI_DOWN_RESTART_MS) {
+      safeRestart("Wi-Fi down too long");
+    } else if (now - lastWifiRetryMs >= WIFI_RETRY_MS) {
+      lastWifiRetryMs = now;
+      Serial.println("[Recovery] Clean Wi-Fi retry");
+      WiFi.disconnect(false);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
+  } else {
+    if (wifiDownSinceMs != 0) {
+      Serial.printf("[Recovery] Wi-Fi back after %lus\n", (now - wifiDownSinceMs) / 1000UL);
+      wifiDownSinceMs = 0;
+    }
+    if (!wsStarted) {
+      initRealtimeDiscovery();
+    }
+  }
+
+  // --- Realtime (WebSocket) supervision ---
+  if (WiFi.status() == WL_CONNECTED && !(wsConnected && wsChannelJoined)) {
+    if (wsDownSinceMs == 0) wsDownSinceMs = now;
+    if (now - wsDownSinceMs >= WS_DOWN_RESTART_MS) {
+      Serial.println("[Recovery] Realtime not joined -> soft WebSocket reconnect (no reboot)");
+      webSocket.disconnect();
+      wsConnected     = false;
+      wsChannelJoined = false;
+      wsDownSinceMs   = now;
+    }
+  } else {
+    wsDownSinceMs = 0;
+  }
+
+  // Re-send the channel join if the server closed it
+  if (wsConnected && !wsChannelJoined && now - wsJoinSentMs > 5000) {
+    sendChannelJoin();
+  }
+
+  // --- Heap supervision ---
+  if (ESP.getMaxAllocHeap() < MIN_MAX_ALLOC_HEAP) {
+    lowHeapStrikes++;
+    if (lowHeapStrikes >= LOW_HEAP_STRIKES_MAX) {
+      safeRestart("Heap too fragmented for TLS");
+    }
+  } else {
+    lowHeapStrikes = 0;
+  }
+}
+
+void logHeap(unsigned long now) {
+  static unsigned long lastHeapLogMs = 0;
+  if (now - lastHeapLogMs < HEAP_LOG_MS) return;
+  lastHeapLogMs = now;
+  Serial.printf("[Heap] free=%u maxBlock=%u minEver=%u | WiFi=%s RSSI=%d | WS=%s\n",
+                ESP.getFreeHeap(),
+                ESP.getMaxAllocHeap(),
+                ESP.getMinFreeHeap(),
+                WiFi.status() == WL_CONNECTED ? "UP" : "DOWN",
+                WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
+                (wsConnected && wsChannelJoined) ? "JOINED" : (wsConnected ? "CONNECTED" : "DOWN"));
+}
+
+void setup() {
+  if (DISABLE_BROWNOUT_DETECTOR) {
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+  }
+
+  // Pre-load OFF state before setting pinMode so the relay never glitches ON at boot
+  digitalWrite(PIN_PUMP_RELAY, PUMP_RELAY_ACTIVE_HIGH ? LOW : HIGH);
+  pinMode(PIN_PUMP_RELAY, OUTPUT);
+  writePumpRelay(false);
+
+  setCpuFrequencyMhz(CPU_MHZ);
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.printf("[Boot] Reset reason: %s\n", resetReasonText(esp_reset_reason()));
+
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  pinMode(PIN_ALERT_LED, OUTPUT);
+  pinMode(PIN_VOLTAGE, INPUT);
+  pinMode(PIN_CHARGER_VOLTAGE, INPUT);
+  digitalWrite(PIN_STATUS_LED, LOW);
+  digitalWrite(PIN_ALERT_LED, LOW);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  analogSetPinAttenuation(PIN_VOLTAGE, ADC_11db);
+
+  tempSensor.begin();
+  if (tempSensor.getDeviceCount() > 0) {
+    tempSensorReady = true;
+    tempSensor.setWaitForConversion(false);
+    tempSensor.requestTemperatures();
+    lastTempRequestMs = millis();
+    tempConversionPending = true;
+  } else {
+    Serial.println("[Warning] DS18B20 not detected on GPIO 4.");
+  }
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setTimeOut(50); // Prevent I2C bus hang from triggering interrupt watchdog
+  if (tsl.begin()) {
+    tslReady = true;
+    tsl.enableAutoRange(true);
+    tsl.setIntegrationTime(TSL2561_INTEGRATIONTIME_13MS);
+  } else {
+    Serial.println("[Warning] TSL2561 not detected.");
+  }
+
+  delay(800);
+  latestBat = readBatteryStatus();
+  latestChg = readChargingStatus();
+  latestEnv = readEnvSensors();
+  digitalWrite(PIN_STATUS_LED, latestChg.isCharging ? HIGH : LOW);
+  Serial.printf("[Boot] Battery (GPIO34): %.2f V (%.0f mV) | Charging (GPIO23): %s\n",
+                latestBat.voltage,
+                latestBat.pinMillivolts,
+                latestChg.isCharging ? "HIGH / CHARGING" : "LOW / IDLE");
+
+  connectWiFi();
+  if (WiFi.status() == WL_CONNECTED) {
+    seedLatestCareActBaseline();
+    initRealtimeDiscovery();
+  }
+
+  delay(SERVO_STARTUP_DELAY_MS);
+  initServo();
+
+  unsigned long now = millis();
+  lastSampleMs          = now;
+  lastSunTrackMs        = now;
+  lastRemotePollMs      = now;
+  lastTelemetryUploadMs = now;
+  lastRealtimeBcastMs   = now;
+  lastWsHeartbeatMs     = now;
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // Accumulate sunlight exposure duration in ms while exposed; pause without resetting when shaded
+  unsigned long sunDeltaMs = now - lastSunTrackMs;
+  lastSunTrackMs = now;
+  if (latestEnv.sunlightState == 1) {
+    sunExposureAccumMs += sunDeltaMs;
+  }
+
+  maintainConnectivity(now);
+  logHeap(now);
+
+  updateServoSmooth(now);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    webSocket.loop();
+  }
+
+  // Keep Supabase WebSocket alive
+  if (wsConnected && (now - lastWsHeartbeatMs >= WS_HEARTBEAT_MS)) {
+    lastWsHeartbeatMs = now;
+    String hb = "{\"topic\":\"phoenix\",\"event\":\"heartbeat\",\"payload\":{},\"ref\":\"" +
+                String(wsMsgRef++) + "\"}";
+    webSocket.sendTXT(hb);
+  }
+
+  // Enforce manual water pump countdown timer
+  if (isManualPumpOn && (now - manualPumpStartMs >= (unsigned long)manualPumpDurationSec * 1000UL)) {
+    writePumpRelay(false);
+    Serial.println("[Pump Timer] Countdown finished -> OFF.");
+  }
+
+  // Enforce local fail-safe timeout
+  if (isManualMode && (now - lastManualActivityMs >= MANUAL_FAILSAFE_MS)) {
+    exitManualModeToAuto("Local inactivity timeout");
+  }
+
+  // Green status LED: solid ON while charging, 1s heartbeat blink otherwise
+  updateStatusLed(now);
+
+  // Sample sensors every 1 second for live cards
+  if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
+    lastSampleMs = now;
+
+    latestBat = readBatteryStatus();
+    latestChg = readChargingStatus();
+    latestEnv = readEnvSensors();
+
+    // Stop manual pump immediately if water drops below 40% before the timer ends
+    if (isManualPumpOn && latestEnv.waterPercent < MANUAL_PUMP_WATER_MIN_PCT) {
+      writePumpRelay(false);
+      Serial.printf("[Manual Pump] Stopped early (water level %d%% < %d%%).\n",
+                    latestEnv.waterPercent,
+                    MANUAL_PUMP_WATER_MIN_PCT);
+    }
+
+    if (!isManualMode) {
+      updateAutomatedActuators(latestEnv, now);
+    }
+
+    updateStatusLed(now);
+    updateAlertLed(latestEnv, latestBat);
+    printSensorReadings(latestEnv, latestBat, latestChg);
+  }
+
+  // Broadcast live battery, charging, sensors, and actuator state (immediate on change, else every 1s)
+  if (wsConnected && wsChannelJoined &&
+      (actuatorStateDirty || (now - lastRealtimeBcastMs >= REALTIME_BCAST_MS))) {
+    actuatorStateDirty = false;
+    lastRealtimeBcastMs = now;
+    sendRealtimeBroadcasts();
+  }
+
+  bool servoIdle = (currentServoUs == targetServoUs);
+
+  // Poll remote control commands while servo is idle so HTTPS requests never stutter the 5s sweep
+  if (servoIdle && (now - lastRemotePollMs >= REMOTE_POLL_MS)) {
+    lastRemotePollMs = now;
+    syncRemoteController(now);
+  }
+
+  // Save sensor snapshot to EnvParam every 5 minutes (300,000 ms) for the trend graph
+  if (servoIdle && (now - lastTelemetryUploadMs >= TELEMETRY_UPLOAD_MS)) {
+    if (uploadTelemetry(latestEnv)) {
+      lastTelemetryUploadMs = now;
+    } else {
+      // Retry in 30s instead of waiting another 5 minutes
+      lastTelemetryUploadMs = now - TELEMETRY_UPLOAD_MS + 30000UL;
+    }
+  }
+}

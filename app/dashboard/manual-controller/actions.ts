@@ -8,6 +8,8 @@ import { getSavedEsp32LinkAction } from '../actions';
 
 const MANUAL_LOCK_TIMEOUT_SECONDS = 100;
 const MAX_ACTIVITY_DESC_LENGTH = 200;
+const DEFAULT_PUMP_TIMER_SECONDS = 30;
+const CAREACT_SYNC_LIMIT = 100;
 
 export interface LiveSensorReading {
   id?: string | number;
@@ -19,6 +21,22 @@ export interface LiveSensorReading {
   isoTime: string;
   source: 'esp32-websocket';
 }
+
+export interface ActuatorState {
+  pumpState: boolean;
+  shadeState: boolean;
+  pumpTimer: number;
+  source: 'careact' | 'default';
+  updatedAt: string | null;
+}
+
+const DEFAULT_ACTUATOR_STATE: ActuatorState = {
+  pumpState: false,
+  shadeState: false,
+  pumpTimer: DEFAULT_PUMP_TIMER_SECONDS,
+  source: 'default',
+  updatedAt: null,
+};
 
 const getSupabase = () => {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
@@ -64,6 +82,119 @@ async function getActiveDeviceId(): Promise<string | null> {
   }
 }
 
+async function resolveCurrentActuatorState(
+  supabase: ReturnType<typeof getSupabase>,
+  activeDeviceId: string | null
+): Promise<ActuatorState> {
+  if (!activeDeviceId) {
+    return { ...DEFAULT_ACTUATOR_STATE };
+  }
+
+  const { data, error } = await supabase
+    .from('CareAct')
+    .select('desc, created_at')
+    .eq('device_id', activeDeviceId)
+    .order('created_at', { ascending: false })
+    .limit(CAREACT_SYNC_LIMIT);
+
+  if (error || !Array.isArray(data) || data.length === 0) {
+    if (error) {
+      console.error('Error resolving actuator state from CareAct:', error);
+    }
+    return { ...DEFAULT_ACTUATOR_STATE };
+  }
+
+  let pumpState = false;
+  let shadeState = false;
+  let pumpTimer = DEFAULT_PUMP_TIMER_SECONDS;
+  let pumpResolved = false;
+  let shadeResolved = false;
+  let timerResolved = false;
+  let updatedAt: string | null = null;
+
+  for (const row of data) {
+    const desc = typeof row?.desc === 'string' ? row.desc.trim() : '';
+    if (!desc) continue;
+    const lower = desc.toLowerCase();
+
+    if (!timerResolved) {
+      const timerMatch = desc.match(/water pump timer adjusted to\s+(\d+)\s*seconds?/i);
+      if (timerMatch) {
+        const parsedTimer = Number(timerMatch[1]);
+        if (Number.isFinite(parsedTimer) && parsedTimer >= 0 && parsedTimer <= 60) {
+          pumpTimer = Math.round(parsedTimer);
+          timerResolved = true;
+          if (!updatedAt) updatedAt = row.created_at ?? null;
+        }
+      }
+    }
+
+    const isAutoReset =
+      lower.includes('equipment reset to off') ||
+      lower.includes('switched to automatic control') ||
+      lower.includes('reverted to automatic control');
+
+    if (isAutoReset) {
+      if (!pumpResolved) {
+        pumpState = false;
+        pumpResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      }
+      if (!shadeResolved) {
+        shadeState = false;
+        shadeResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      }
+    }
+
+    if (!pumpResolved && lower.includes('water pump') && !lower.includes('timer')) {
+      if (lower.includes('turned off') || lower.includes('blocked') || lower.includes('stopped')) {
+        pumpState = false;
+        pumpResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      } else if (lower.includes('turned on')) {
+        pumpState = true;
+        pumpResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      }
+    }
+
+    if (!shadeResolved && (lower.includes('sun shade') || lower.includes('sunshade'))) {
+      if (
+        lower.includes('closed') ||
+        lower.includes('set to off') ||
+        lower.includes('turned off') ||
+        lower.includes('stopped')
+      ) {
+        shadeState = false;
+        shadeResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      } else if (
+        lower.includes('running') ||
+        lower.includes('open') ||
+        lower.includes('set to on') ||
+        lower.includes('turned on')
+      ) {
+        shadeState = true;
+        shadeResolved = true;
+        if (!updatedAt) updatedAt = row.created_at ?? null;
+      }
+    }
+
+    if (pumpResolved && shadeResolved && timerResolved) {
+      break;
+    }
+  }
+
+  return {
+    pumpState,
+    shadeState,
+    pumpTimer,
+    source: pumpResolved || shadeResolved || timerResolved ? 'careact' : 'default',
+    updatedAt,
+  };
+}
+
 export async function getManualControllerDeviceAction() {
   try {
     const savedRes = await getSavedEsp32LinkAction();
@@ -90,24 +221,28 @@ export async function getManualControllerDeviceAction() {
 export async function getGlobalManualStateAction() {
   try {
     const supabase = getSupabase();
-    const currentAccID = await getLoggedInAccID();
+    const [currentAccID, activeDeviceId, activeHoldersRes] = await Promise.all([
+      getLoggedInAccID(),
+      getActiveDeviceId(),
+      supabase
+        .from('UserAcc')
+        .select('AccID, username, is_global_manual, manual_updated_at')
+        .eq('is_global_manual', true)
+        .order('manual_updated_at', { ascending: false }),
+    ]);
 
-    const { data: activeHolders, error } = await supabase
-      .from('UserAcc')
-      .select('AccID, username, is_global_manual, manual_updated_at')
-      .eq('is_global_manual', true)
-      .order('manual_updated_at', { ascending: false });
+    if (activeHoldersRes.error) throw activeHoldersRes.error;
 
-    if (error) throw error;
-
-    const holders = Array.isArray(activeHolders) ? activeHolders : [];
+    const holders = Array.isArray(activeHoldersRes.data) ? activeHoldersRes.data : [];
     if (holders.length === 0) {
+      const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
       return {
         success: true,
         isManualActive: false,
         holderAccID: null,
         holderUsername: null,
         currentAccID,
+        actuatorState,
       };
     }
 
@@ -128,7 +263,6 @@ export async function getGlobalManualStateAction() {
       const timeoutDesc =
         'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)';
       const nowIso = new Date(nowMs).toISOString();
-      const activeDeviceId = await getActiveDeviceId();
 
       if (activeDeviceId) {
         await supabase.from('CareAct').insert([
@@ -142,12 +276,14 @@ export async function getGlobalManualStateAction() {
         revalidatePath('/dashboard/care-activity');
       }
 
+      const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
       return {
         success: true,
         isManualActive: false,
         holderAccID: null,
         holderUsername: null,
         currentAccID,
+        actuatorState,
       };
     }
 
@@ -159,12 +295,14 @@ export async function getGlobalManualStateAction() {
         .in('AccID', duplicateIds);
     }
 
+    const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
     return {
       success: true,
       isManualActive: true,
       holderAccID: primary.AccID,
       holderUsername: primary.username,
       currentAccID,
+      actuatorState,
     };
   } catch (err: any) {
     console.error('Error fetching global manual state:', err);
@@ -174,6 +312,7 @@ export async function getGlobalManualStateAction() {
       holderAccID: null,
       holderUsername: null,
       currentAccID: null,
+      actuatorState: null,
     };
   }
 }
@@ -184,6 +323,7 @@ export async function handleModeToggleAction(isManual: boolean) {
     if (!accID) return { success: false, error: 'Not authenticated' };
 
     const supabase = getSupabase();
+    const activeDeviceId = await getActiveDeviceId();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -205,11 +345,13 @@ export async function handleModeToggleAction(isManual: boolean) {
       });
 
       if (otherActiveHolder) {
+        const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
         return {
           success: false,
           lockedByOther: true,
           holderUsername: otherActiveHolder.username,
           error: `Manual override is currently active and locked by '${otherActiveHolder.username}'.`,
+          actuatorState,
         };
       }
 
@@ -237,7 +379,6 @@ export async function handleModeToggleAction(isManual: boolean) {
     const description = isManual
       ? 'System switched to Manual control'
       : 'System switched to Automatic control (Equipment reset to OFF)';
-    const activeDeviceId = await getActiveDeviceId();
 
     if (activeDeviceId) {
       await supabase.from('CareAct').insert([
@@ -251,7 +392,8 @@ export async function handleModeToggleAction(isManual: boolean) {
       revalidatePath('/dashboard/care-activity');
     }
 
-    return { success: true };
+    const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
+    return { success: true, actuatorState };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);
     return { success: false, error: err?.message || 'Failed to toggle control mode.' };
@@ -274,7 +416,69 @@ export async function logCareActivityAction(description: string) {
     }
 
     const supabase = getSupabase();
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const { data: lockRows, error: lockCheckError } = await supabase
+      .from('UserAcc')
+      .select('AccID, username, is_global_manual, manual_updated_at')
+      .or(`AccID.eq.${accID},is_global_manual.eq.true`);
+
+    if (lockCheckError) throw lockCheckError;
+
+    const rows = Array.isArray(lockRows) ? lockRows : [];
+    const myRow = rows.find((r) => r.AccID === accID);
+    const otherActiveHolder = rows.find((r) => {
+      if (r.AccID === accID || !r.is_global_manual) return false;
+      const updatedMs = r.manual_updated_at ? new Date(r.manual_updated_at).getTime() : 0;
+      return updatedMs > 0 && (nowMs - updatedMs) / 1000 <= MANUAL_LOCK_TIMEOUT_SECONDS;
+    });
+
+    const myUpdatedMs = myRow?.manual_updated_at
+      ? new Date(myRow.manual_updated_at).getTime()
+      : 0;
+    const isMyLockValid =
+      Boolean(myRow?.is_global_manual) &&
+      myUpdatedMs > 0 &&
+      (nowMs - myUpdatedMs) / 1000 <= MANUAL_LOCK_TIMEOUT_SECONDS;
+
+    if (!isMyLockValid) {
+      if (myRow?.is_global_manual) {
+        await supabase
+          .from('UserAcc')
+          .update({ is_global_manual: false, manual_updated_at: null })
+          .eq('AccID', accID);
+
+        await supabase.from('CareAct').insert([
+          {
+            desc: 'System automatically reverted to Automatic control due to 10s timeout (Equipment reset to OFF)',
+            AccID: accID,
+            device_id: activeDeviceId,
+            created_at: nowIso,
+          },
+        ]);
+        revalidatePath('/dashboard/care-activity');
+      }
+
+      const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
+
+      if (otherActiveHolder) {
+        return {
+          success: false,
+          lockedByOther: true,
+          holderUsername: otherActiveHolder.username,
+          error: `Manual control is currently locked by '${otherActiveHolder.username}'.`,
+          actuatorState,
+        };
+      }
+
+      return {
+        success: false,
+        lockExpired: true,
+        error: 'Manual control is not active or has expired. Switch back to Manual mode first.',
+        actuatorState,
+      };
+    }
 
     await supabase
       .from('UserAcc')
@@ -294,7 +498,8 @@ export async function logCareActivityAction(description: string) {
     if (insertError) throw insertError;
 
     revalidatePath('/dashboard/care-activity');
-    return { success: true };
+    const actuatorState = await resolveCurrentActuatorState(supabase, activeDeviceId);
+    return { success: true, actuatorState };
   } catch (err: any) {
     console.error('Unexpected error in server action:', err);
     return { success: false, error: err?.message || 'Failed to log care activity.' };
